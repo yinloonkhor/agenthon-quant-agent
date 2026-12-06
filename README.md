@@ -9,8 +9,10 @@ finance. It reached the **second-highest score** on the hidden Final set: 0.1429
 ordered by upload time ([leaderboard](https://www.agenthon.net/2026/results/)).
 
 Hidden tests grade every output, and a task counts only if every check passes, so scores are low across the board
-(the top was 0.1786). Every team used the same model (`nvidia/nemotron-3-super-120b-a12b`) with at most 25 requests
-per task, so the work was all in the harness around it.
+(the top was 0.1786). Every team used the same model (`nvidia/nemotron-3-super-120b-a12b`) under tight limits: at
+most **25 requests per task**, **4,000 output tokens per reply** (reasoning included) and a **time cap per task**. A reply that
+hits the token limit is cut off mid-code, so much of the work was making the harness get the most out of that
+budget.
 
 ## What makes it work
 
