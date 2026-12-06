@@ -1,0 +1,24 @@
+{
+  "schema_version": "1.1.0",
+  "interface_version": "2.0",
+  "competition_id": "agenthon2026-coding-dev",
+  "track": "coding",
+  "phase": "dev",
+  "category": "api",
+  "image": {
+    "registry": "docker.io",
+    "repository": "yinloonkhor/t1-smol",
+    "digest": "sha256:98862fff9fd8e31d374458fb5ac8186299e42e0a314a968a1cb6e0ccca9d3f06"
+  },
+  "image_access": "public",
+  "models": [
+    {
+      "name": "nvidia/nemotron-3-super-120b-a12b",
+      "version": "rl-030326-fp8",
+      "revision": "rl-030326-fp8",
+      "training_cutoff": "unpublished",
+      "access": "api"
+    }
+  ],
+  "license": "MIT"
+}

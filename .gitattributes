@@ -1,0 +1,3 @@
+# Store every file byte for byte: the skill notes keep their own CRLF/LF line endings, and the image is built from
+# exactly these bytes. No line-ending conversion on checkout or commit.
+* -text

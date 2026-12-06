@@ -1,0 +1,1366 @@
+"""Track 1 agent, version 4_16: version 4_15 (below) with fixes from the analysis of its runs on new units: JSON
+example placeholders like <object> mean any object (the output check had asked for a single value); a faster
+helpers.risk.gpd_fit (scipy's fit refined once) and guidance to use scipy inside rolling loops; a diagnosis when a
+script is killed by the system (likely out of memory); the runner keeps variables up to 32 MB; year_fraction says to
+use intraday=True with timestamps; per-group work vectorized.
+
+Track 1 agent, version 4_15: version 4_14 (below) with requests refused for a transient reason (429, 5xx, a
+dropped connection) retried after a wait instead of ending the unit (RETRY_WAITS, at most RETRY_TOTAL_SEC per run).
+
+Track 1 agent, version 4_14 (from 4_13: the trace-analysis fixes; and 4_12: the coverage additions): scripts run
+through t1_runner.py, which keeps a script's variables after each successful run, so after an append only the new
+lines run (a slow early stage is not paid again; a full run is used whenever the new lines cannot run on their own);
+near the end, with named files missing, a [Rescue] note lists the kept variables so a short save section can write
+them.
+
+Track 1 agent, version 4_9: version 4_8 (below) with an edit that matches apart from indentation shifted to the
+file's indentation, the place a timed-out script was stopped (faulthandler dump) and its last printed lines, and
+helper fixes (which rate is base and which is quote in fx_forward, a bill shorter than one coupon period in
+bootstrap_par_curve_gaps, return values on the helper cards). Also: a reply without a tool call adds no user message
+(the chat template drops all earlier reasoning before the last user message); its note replaces the closing reminder
+of the last message, as in 4_2. Reasoning goes back as both reasoning_content and reasoning. After repeated cuts the
+note says to continue the same script, not to start a new version.
+
+Track 1 agent, version 4_8: version 4_7 (4_6 plus the model's reasoning sent back with each assistant turn) with
+the tool names and argument keys the model was trained on, translated at the boundary (see OUTWARD_NAMES).
+
+Track 1 agent, version 4_6: version 4_5 (below) with two fixes from its two train runs: a script run is cut
+short so it ends RUN_RESERVE_SEC before the watchdog (a rerun took the Black-Scholes example past 585 s), and the
+helpers read "ACT/365" as days / 365 (they refused it as ambiguous three times; every task that writes it means that).
+
+Track 1 agent, version 4_5: version 4_4 (below) with every overwrite allowed again, as in 4_3 (4_4's rule, an
+overwrite only after a failed run, refused SMA's rewrite of a script that ran but saved nothing 4 times, and on the
+Black-Scholes example the churn moved into 15 new scratch scripts), and a helper for par curves with gaps
+(fixed_income.bootstrap_par_curve_gaps: zero-coupon and yield curve called bootstrap_par_curve with maturities
+1, 2, 3, 5, 7, 10, which it refuses, and wrote their own bootstrap).
+
+Track 1 agent, version 4_4, built from version 4_3 (below), from its 12-unit train run. New in 4_4:
+- (Undone in 4_5) An existing script is overwritten only when its last run failed.
+- A .py script is run after every write_file, append_file and edit_file unless the call says run=false (02 ran
+  every code block; in 4_3, 88 of 91 writes and edits left run out, and 52 of 229 requests were separate run_file
+  calls; on FX forward six unrun sections ended in an indentation error at line 471 found only at the end).
+- After CUT_STREAK replies in a row were cut at the output limit with their call lost, write_file is not offered
+  until a call goes through, and a note says to send the script in parts with append_file (on yield curve 4_3 lost 7
+  replies in a row to whole-script rewrites of about 12,000 characters; a cut reply never reaches the harness, so a
+  refusal cannot act on it, but the model follows the tool list it is given).
+
+Version 4_3's description follows.
+
+Track 1 agent, version 4_3, built from version 4_1 (below). New in 4_3, from the research round (BATS, "More with
+Less" turn control, SWE-agent's interface design, NVIDIA's model card):
+- Budget notes: the steps line gives requests and seconds left, and one [Budget] note each at 12, 6, 3 and 1 requests
+  left, from "save every output now" to "last request". Removing such reminders cost 5-17 points in "More with Less".
+- A finish phase: in the last FINISH_LEFT requests only write_file, append_file, edit_file, run_file and final_answer
+  are offered (7 of 8 train failures of 04 used all 24 requests; final_answer came in 3-5 of 12 runs).
+- Reasoning budget 800 instead of 1,500 (the route closes thinking by budget+500 tokens, which come out of the 4,000).
+- From the 02-vs-04 train comparison: the CSV output check flags only a column with no value in any row (tasks
+  require NaN in some rows, and 04 chased them for about 20 requests on three passing units); a note says to call
+  final_answer once every named file is saved and checked; the write cap is 8,000 characters and an existing script
+  may be overwritten (02 passed with whole programs of 6-10k characters; 04 lost 8 of 24 requests to refusals on
+  yield curve); the prompt says to save each output as soon as it is computed. Output names in subheadings of an
+  output section now count (4 of 12 train tasks name their files only there, so neither the missing-file notes nor
+  the final note could speak), and JSON examples with masked digits (0.0XXXXXX) are read, so zero-coupon's "1" keys
+  are compared with saved "1.0" keys.
+- write_file and append_file results give the script's outline (functions with line numbers); a read_file of a script
+  whose every line the model sent itself is answered once with that fact and the outline instead of the text (28 of
+  40 reads in 12 train runs of 4_1).
+- Each reply's token use and seconds are logged ("[smol] usage: ..."), with totals at the end (from 4_2).
+
+Version 4_1's description follows.
+
+Track 1 agent, version 4_1, built from version 04 (3_11, below). New in 4_1:
+- search_file(path, text, context=2): the numbered lines that contain a text, so the model finds code instead of
+  paging through its script with read_file (16% of all requests in 12 train runs).
+- The notes on unsaved named files list them in the task's order and say which to save first.
+- The output check compares a saved JSON file with the task's JSON example for it (key names and types, never
+  values): a train run saved keys "1.0" where the example had "1".
+- Each request shortens the tool results older than KEEP_FULL_STEPS steps (SWE-agent: 18.0% vs 15.0% with the full
+  history; our late requests got slow and one run hit the watchdog at 585 s). The stored history stays complete.
+- The overwrite refusal and the lost-call note state the script's line count and last line.
+
+Version 04's description follows (it is version 3_8 plus write sizes, tolerant arguments and the watchdog).
+
+Track 1 agent, version 3_8 ("hybrid"): version 3_7 (native tool calling, below) plus, from version 3_6, the
+harness's output checks (a note in the closing reminder when the output folder changed, and one hold of a final_answer
+whose outputs would fail before any number is checked), continuation of cut write_file/append_file calls (the complete
+lines of the cut content are saved and the model is asked to append the rest), and a `python` notebook tool: a
+persistent restricted session (smolagents' LocalPythonExecutor, set up as 3_6's CodeAgent sets it up) for looking at
+the inputs and small calculations; the solution still goes in script files run in real Python.
+
+Version 3_7's description follows.
+
+Track 1 agent, version 05 (experimental): version 04 with NATIVE TOOL CALLING instead of code in the text.
+
+Contract: `solve --task-dir /input --out /app/output`. The only model is the House route
+($MODEL_ENDPOINT/v1/chat/completions, $MODEL_NAME, bearer $MODEL_TOKEN).
+
+Loop: every request sends an OpenAI `tools` list; the model acts only through tool calls (write_file, append_file,
+edit_file, run_file, read_file, load_skill, load_helpers, final_answer). The history is kept in the native format
+(an assistant message with `tool_calls`, then one `tool` message per call), as in the harnesses Nemotron 3 Super was
+trained on (OpenHands, OpenCode, Codex, Qwen Code). smolagents' ToolCallingAgent is not used: it replays earlier
+calls as text ("Calling tools: [...]") in assistant messages and their results as user messages, runs several calls
+of one reply in parallel threads, and rejects final_answer next to other calls. This loop runs the calls of a reply
+in order. Scripts run in real Python with run_file (tools.py); there is no persistent Python session.
+
+Budget: at most 24 model requests (the House allows 25; one spare); a counting wrapper refuses any request beyond
+24. The run ends at final_answer, at the cap, at the time cap, or after two replies in a row with no tool call.
+
+Kept from version 04: the task message with full input paths, the canary scrub and the final sweep, the BM25 picks
+delivered with the output of call 1 (Library queue), the closing <system-reminder> (steps left, load reminder, cut
+note), results cut to about 1,500 characters, the reasoning settings, the seed, no SDK retries.
+"""
+from __future__ import annotations
+
+import argparse
+import inspect
+import ast
+import json
+import os
+import pathlib
+import re
+import sys
+import threading
+import time
+
+os.environ.setdefault("HOME", "/tmp")  # the platform runs as uid 65534 with no home and a read-only root
+os.environ.setdefault("HF_HOME", "/tmp/hf")
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import support  # noqa: E402
+import tools as toolbox  # noqa: E402
+
+MAX_REQUESTS = 24
+HARD_UNIT_SEC = float(os.environ.get("AGENT_HARD_CAP_SEC", "600"))
+PROCESS_START = time.monotonic()  # the platform's clock starts with the process
+OBSERVATION_CHARS = 1500  # tool results sent back are cut to this, keeping the tail of a traceback
+LOAD_BUDGET_CHARS = 30000  # total level-2 text (skills and helper groups) the model may load in one run
+MAX_OUTPUT_TOKENS = 4000  # per request, thinking included (competition limit)
+REASONING_BUDGET = 800  # thinking tokens per reply, sent with every request (AGENT_REASONING_BUDGET overrides)
+LOAD_REMINDERS = 3  # the load reminder repeats after each output until something is loaded, at most this often
+RUN_TIMEOUT_SEC = 120  # per script run (run_file)
+RUN_RESERVE_SEC = 20  # 4_6: a script run stops this long before the watchdog, so the run ends normally
+STEP_TIMEOUT_SEC = RUN_TIMEOUT_SEC + 30  # per python (notebook) call, as 3_6's step timeout, so run_file stops first
+SILENT_REPLIES = 2  # this many replies in a row without a tool call end the run
+RETRY_WAITS = (5, 15, 30)  # 4_15: seconds before each retry of a request refused for a transient reason
+RETRY_TOTAL_SEC = 90  # most waiting for retries in one run
+RETRY_RESERVE_SEC = 120  # no retry wait once fewer seconds than this remain before the hard cap
+MAX_SALVAGES = 2  # a cut write_file/append_file is salvaged at most this often in a row for the same file
+
+SYSTEM_PROMPT = """You are an expert quantitative-finance programmer. You solve the task by writing Python scripts and running them, using the tools you are given.
+Act only through tool calls. One reply may hold several tool calls; they run in order.
+Scripts run in full Python with the work directory as the current directory; each script reads its inputs and saves
+what a later script needs. Files you write persist. If a script fails, you get its traceback with the failing line.
+Roles: python(code) is a notebook for looking at the inputs and small calculations; its variables persist between
+calls. The solution goes in script files, written with write_file (a longer one in sections, then append_file),
+fixed with edit_file; every write, append or edit of a .py script runs it and returns its output in the same
+result. Each call writes at most 8,000 characters (about 200 lines).
+Each tool result ends with a <system-reminder> from the harness: the steps left and any note about your last reply.
+Follow it in your next reply.
+
+How to spend your calls:
+- Call 1: inspect the inputs in the notebook, python(code): print what the previews in the task do not show (shapes,
+  columns, dtypes, ranges). In the same reply, load the skills and helper groups whose cards fit the task
+  (load_skill, load_helpers).
+- Call 2: write the full solution as solve.py, with asserts on the key invariants, saving every deliverable, and run
+  it: write_file("solve.py", code, run=true).
+- Each reply is cut at 4,000 tokens, thinking included. If solve.py is longer than about 200 lines, write it in
+  sections: write_file("solve.py", part_1, run=true) now, append_file("solve.py", part_2, run=true) next.
+- Save each output file as soon as it is computed, so an error later in the script does not lose it.
+- Later calls: fix only what failed, with edit_file("solve.py", old_text, new_text, run=true); it shows the edited
+  lines and the new output. If the same error appears twice, change approach.
+- Print only key numbers and shapes, never whole tables.
+- When the deliverables are saved and your asserts pass, call final_answer("done").
+- In the last 3 steps only write_file, append_file, edit_file, run_file and final_answer are offered: save
+  whatever outputs you have, then call final_answer("done").
+
+{instructions}"""
+
+INSTRUCTIONS = """Task rules:
+- Paths in the task text may be written for another layout (for example /app/data/...): use the real paths given in
+  the task message. Save deliverables only in the output directory named there.
+- Implement exactly the methods, formulas, conventions, file names, columns, formats and units the task states.
+  Compute everything from the inputs; never hardcode results or write placeholder values.
+- Read columns with df["name"], never df.name (row.T is the transpose, not the column T).
+- No network. Libraries: numpy, pandas, scipy, pyarrow, statsmodels, scikit-learn, arch."""
+
+CUT_NOTE = (f"\nYour last reply was cut at the {MAX_OUTPUT_TOKENS:,}-token output limit and its tool call was lost: "
+            "nothing was written or run. Send the same content in parts of at most about 180 lines: write_file with "
+            "the first part, then append_file with the next, each with run=true.")
+# 4_1: when a script is being built, the note says what it holds (5 of 24 overwrite refusals came right after a cut:
+# the model resent the whole script with write_file). 4_3: overwrites are allowed, so the lost call may have been a
+# rewrite; the note names both cases.
+CUT_SCRIPT_NOTE = (f"\nYour last reply was cut at the {MAX_OUTPUT_TOKENS:,}-token output limit and its tool call was "
+                   "lost. Nothing was written: {name} is unchanged, {lines} lines ending with: {last}. If you were "
+                   "adding a section, continue with append_file from there; if you were rewriting it, send the new "
+                   "version as write_file with its first part, then append_file. At most about 180 lines per call.")
+NOT_RUN_NOTE = ("\n(Not run yet. Run each section as you add it, with run=true, so an error shows while it is small; "
+                "every section left unrun is checked only at the end.)")
+# 4_1: the files in the task's order and the one to save first (a list alone did not say where to start)
+NOTHING_SAVED = ("\nYour script ran, but none of the {n} files named in the task is saved yet ({names}). Save {first} "
+                 "first, in the section that computes it, then the others as you go.")
+LATE_MISSING = ("\nFew requests are left and {k} of {n} files named in the task are still not saved: {names}. Save "
+                "{first} first, in the section that computes it, then the others; save what you have now.")
+KEEP_FULL_STEPS = 5  # tool results of the last this many steps go to the model in full; older ones are shortened
+OLD_HEAD_CHARS, OLD_TAIL_CHARS = 300, 200  # what an older tool result keeps of its start and end
+SHORTENED = "\n...[older output shortened: {n} characters]...\n"
+LOADED_MARK = "\n\nLOADED (full text, not cut):\n"
+LATE_LEFT = 6  # requests left at which missing named files are pointed out once
+# 4_14: near the end, with named files still missing, the note lists the variables the script's last successful run
+# kept, so a short appended save section can write them without rerunning anything (stable-residual held its monthly
+# results in a list and timed out before its final "write outputs" section, in all three runs)
+RESCUE_LEFT = 3
+RESCUE_VARS = 15  # most variables named in the note
+RESCUE = ("\n[Rescue] {k} named file(s) are still missing ({names}). The variables from the last successful run of "
+          "{script} are kept: {vars}. append_file runs only the new lines, with these variables: append a short "
+          "section that saves the missing files from them now (to_csv / json.dump), without recomputing anything.")
+# 4_3: one note each when this many requests are left (BATS, "More with Less": numbers, after every result)
+BUDGET_NOTES = {
+    12: "\n[Budget] Half of your requests are used. Every file named in the task should be saved by now, computed "
+        "by your script even if some values still need fixing (never placeholders); fix the values after that.",
+    6: "\n[Budget] 6 requests left: stop exploring (no more reading or notebook checks). Fix what fails with "
+       "edit_file(..., run=true) and keep every output saved.",
+    3: "\n[Budget] 3 requests left: from now on only write_file, append_file, edit_file, run_file and final_answer are "
+       "offered. Make sure every output is saved, then call final_answer.",
+    1: "\n[Budget] This is your last request: what is saved after it is scored, and nothing more runs. If one edit "
+       "fixes an output, make it with run=true; otherwise call final_answer.",
+}
+CUT_STREAK = 2  # 4_4: replies in a row cut with their call lost, after which write_file is not offered
+CUT_NO_WRITE = ("\n[Size] Your last {n} replies were cut at the 4,000-token limit, each trying to send more than fits in "
+                "one reply, so write_file is not offered until a call goes through. Continue in the same file: "
+                "append_file adds the next part (at most about 180 lines) and edit_file changes part of it; keep "
+                "{stem}.py as the one script, with no new versions.")
+FINISH_LEFT = 3  # requests at the end that offer only FINISH_TOOLS
+FINISH_TOOLS = ("write_file", "append_file", "edit_file", "run_file", "final_answer")
+WATCHDOG_MARGIN_SEC = 15  # the process ends this long before the hard cap, whatever step is running
+WATCHDOG: list = []  # the running watchdog timer; cancelled when the run ends normally
+# Super never loaded a skill or helper group in twelve runs of version 02 and guessed helper names instead; notes at
+# the end of the output, in a system reminder, were followed more often than notes inside it.
+LOAD_REMINDER = ("\nNothing is loaded yet: call load_skill and load_helpers for each card that fits the task. "
+                 "load_helpers lists the group's real function names and arguments; do not guess them.")
+NO_CALL_NOTE = ("\nYour last reply had no tool call, so nothing ran. Act with a tool call (for example write_file with "
+                "run=true), or call final_answer when the deliverables are saved.")
+REMINDER_OPEN, REMINDER_CLOSE = "\n\n<system-reminder>", "\n</system-reminder>"
+# From version 3_6: plain facts about the saved outputs, reported when the output folder changed.
+OUTPUT_PROBLEMS = "\nOutput check by the harness (fix these in your code and save again):\n{items}"
+OUTPUT_OK = ("\nOutput check by the harness: {n} file(s) saved; all open, nothing named is missing, no column or "
+             "value is entirely empty.")
+# 4_3: in 04's train runs the model went on for about 20 requests after its outputs already passed
+ALL_SAVED = ("\nAll {n} files named in the task are saved and pass the harness's checks. If your asserts pass and the "
+             "values follow the task's conventions, call final_answer now; spend more requests only on a value you "
+             "know is wrong.")
+FINISH_HELD = ("Not finished: the outputs would fail before any number is checked:\n{items}\nFix them and save again, "
+               "then call final_answer(\"done\").")
+SALVAGED = ("Your {tool} call was cut at the output limit; its first {n} complete lines were saved to {path}. Continue "
+            "with append_file(\"{path}\", ...), starting from the line after: {line}; then run it.")
+SESSION_HINT = ("[The notebook reports only the top-level statement, not the line inside a function where it failed. "
+                "Put this computation in a script (write_file with run=true) to see the failing line.]")
+
+
+def session_error_note(error: str, code: str) -> str:
+    """For an error in notebook code (from 3_6): the code lines that mention a name or key quoted in the error message
+    (at most 3, numbered; none when the message names nothing), then SESSION_HINT. Errors from run_file scripts
+    already carry their traceback and get nothing; nor do refusals, whose own message says what to do."""
+    if "ScriptFailed" in error or "Code execution failed" not in error:
+        return ""
+    if "too long for one call" in error or "the edit would break" in error:
+        return ""
+    reason = error.split(" due to: ", 1)[-1]
+    names = {g for pair in re.findall(r"'([^'\n]{1,40})'|`([^`\n]{1,40})`", reason) for g in pair if g.strip()}
+    shown = []
+    for number, line in enumerate((code or "").splitlines(), 1):
+        if any(n in line for n in names) and len(shown) < 3:
+            shown.append(f"  line {number}: {line.strip()[:160]}")
+    found = ("\n[Lines of your code that mention " + ", ".join(repr(n) for n in sorted(names)) + ":]\n"
+             + "\n".join(shown)) if shown else ""
+    return found + "\n" + SESSION_HINT
+
+
+# --- recovering the content of a write_file/append_file call cut at the output limit ---
+
+ESCAPES = {"n": "\n", "t": "\t", '"': '"', "\\": "\\", "/": "/", "r": "\r", "b": "\b", "f": "\f"}
+
+
+def json_string_prefix(raw: str, i: int) -> tuple[str, bool, int]:
+    """Decode a JSON string whose opening quote is just before raw[i], tolerating a cut anywhere (mid-escape too:
+    an incomplete escape at the end is dropped). Returns (text, closed, index after it)."""
+    out: list[str] = []
+    n = len(raw)
+    while i < n:
+        c = raw[i]
+        if c == '"':
+            return "".join(out), True, i + 1
+        if c != "\\":
+            out.append(c)
+            i += 1
+            continue
+        if i + 1 >= n:
+            break  # cut right after the backslash
+        e = raw[i + 1]
+        if e != "u":
+            out.append(ESCAPES.get(e, e))
+            i += 2
+            continue
+        digits = raw[i + 2:i + 6]
+        if len(digits) < 4:
+            break  # cut inside \uXXXX
+        try:
+            code = int(digits, 16)
+        except ValueError:
+            break
+        i += 6
+        if 0xD800 <= code < 0xDC00:  # a high surrogate: its low half follows as another \uXXXX
+            low = raw[i:i + 6]
+            if len(low) < 6 and raw[i:].startswith("\\u"[:len(low)]):
+                break  # cut inside the pair
+            if low.startswith("\\u"):
+                try:
+                    low_code = int(low[2:], 16)
+                except ValueError:
+                    low_code = 0
+                if 0xDC00 <= low_code < 0xE000:
+                    out.append(chr(0x10000 + ((code - 0xD800) << 10) + (low_code - 0xDC00)))
+                    i += 6
+                    continue
+            out.append("�")
+            continue
+        out.append("�" if 0xDC00 <= code < 0xE000 else chr(code))
+    return "".join(out), False, n
+
+
+def partial_json_object(raw: str) -> dict[str, tuple[object, bool]]:
+    """The top-level fields of a JSON object that may be cut anywhere: {key: (value, complete)}. String values are
+    decoded (a cut one partly); other values are kept as their raw text, parsed if complete."""
+    fields: dict[str, tuple[object, bool]] = {}
+    raw = raw or ""
+    i, n = 0, len(raw)
+
+    def skip(k: int) -> int:
+        while k < n and raw[k] in " \t\r\n,":
+            k += 1
+        return k
+
+    i = skip(i)
+    if i >= n or raw[i] != "{":
+        return fields
+    i += 1
+    while True:
+        i = skip(i)
+        if i >= n or raw[i] != '"':
+            return fields
+        key, closed, i = json_string_prefix(raw, i + 1)
+        if not closed:
+            return fields
+        while i < n and raw[i] in " \t\r\n":
+            i += 1
+        if i >= n or raw[i] != ":":
+            return fields
+        i += 1
+        while i < n and raw[i] in " \t\r\n":
+            i += 1
+        if i >= n:
+            return fields
+        if raw[i] == '"':
+            value, closed, i = json_string_prefix(raw, i + 1)
+            fields[key] = (value, closed)
+            if not closed:
+                return fields
+            continue
+        m = re.match(r"[^,}]*", raw[i:])
+        text = m.group(0).strip()
+        i += m.end()
+        complete = i < n
+        try:
+            fields[key] = (json.loads(text), complete)
+        except ValueError:
+            fields[key] = (text, False)
+        if not complete:
+            return fields
+
+
+def recover_cut_write(raw: str) -> tuple[str, str] | None:
+    """(path, kept content) of a cut write_file/append_file call: the path must be complete; of the content, a cut
+    one keeps its complete lines (up to its last newline), a complete one is kept whole. None if nothing is kept."""
+    fields = partial_json_object(raw)
+    path, path_ok = fields.get("path", (None, False))
+    content, closed = fields.get("content", (None, False))
+    if not (isinstance(path, str) and path_ok and path.strip() and isinstance(content, str)):
+        return None
+    kept = content if closed else content[:content.rfind("\n") + 1]
+    return (path, kept) if kept.strip() else None
+
+
+class Notebook:
+    """The python tool: a persistent restricted session, smolagents' LocalPythonExecutor configured as version 3_6's
+    CodeAgent configures it (any import, the guarded open, run_file, edit_file, load_skill, load_helpers; print output
+    captured). The executor's own timeout only reports after the code has finished (its thread pool waits on exit),
+    so each call runs in a daemon thread that is waited on for STEP_TIMEOUT_SEC; a call still running then is
+    reported, and the session refuses new code until it ends."""
+
+    def __init__(self, functions: dict) -> None:
+        self.functions = functions
+        self.executor = None
+        self.busy: threading.Thread | None = None
+
+    def start(self):
+        if self.executor is None:
+            from smolagents.local_python_executor import LocalPythonExecutor
+
+            self.executor = LocalPythonExecutor(["*"], max_print_outputs_length=OBSERVATION_CHARS,
+                                                additional_functions=self.functions, timeout_seconds=None)
+            self.executor.send_tools({})
+        return self.executor
+
+    def __call__(self, code: str) -> tuple[bool, str]:
+        """(ok, text): what the code printed and, if it ends with an expression, its value; or the error."""
+        if self.busy is not None and self.busy.is_alive():
+            return False, ("ERROR: the previous python call is still running, so this code did not run. Use the "
+                           "file tools meanwhile, and make notebook code faster.")
+        try:
+            executor = self.start()
+        except Exception as exc:
+            return False, f"ERROR: the python notebook is not available ({type(exc).__name__}: {exc})"
+        box: dict = {}
+
+        def work() -> None:
+            try:
+                box["result"] = executor(code)
+            except BaseException as exc:  # noqa: BLE001 - reported to the model
+                box["error"] = exc
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        thread.join(STEP_TIMEOUT_SEC)
+        if thread.is_alive():
+            self.busy = thread
+            return False, (f"ERROR: the python call was still running after {STEP_TIMEOUT_SEC} seconds; it goes on in "
+                           "the background. Put slow work in a script run with run=true (stopped after "
+                           f"{RUN_TIMEOUT_SEC} seconds).")
+        logs = str(executor.state.get("_print_outputs", "") or "")
+        if "error" in box:
+            error = str(box["error"])
+            text = (f"Execution logs:\n{logs.rstrip()}\n" if logs.strip() else "") + f"ERROR: {error}"
+            return False, text + session_error_note(error, code)
+        result = box["result"]
+        text = logs.rstrip()
+        try:
+            body = ast.parse(code).body
+        except SyntaxError:
+            body = []
+        if result.output is not None and body and isinstance(body[-1], ast.Expr):
+            shown = str(result.output)
+            if len(shown) > toolbox.RESULT_LIMIT:
+                shown = shown[:toolbox.RESULT_LIMIT] + "...[cut]"
+            text += ("\n" if text else "") + f"Out: {shown}"
+        return True, text or "(no output)"
+
+
+def cap_text(text: str, limit: int = OBSERVATION_CHARS) -> str:
+    """Keep the head and, mostly, the tail (where a traceback ends) of a long observation."""
+    if len(text) <= limit:
+        return text
+    head = limit // 5
+    return text[:head] + f"\n...[{len(text) - limit} characters cut]...\n" + text[-(limit - head):]
+
+
+def short_result(content: str, body_chars: int) -> str:
+    """An older tool message in short form: the start and end of its result (the first body_chars characters), then
+    any LOADED text in full; its closing <system-reminder> is dropped (that step's notes are stale)."""
+    body, tail = content[:body_chars], content[body_chars:]
+    loaded = tail[:tail.rfind(REMINDER_OPEN)] if REMINDER_OPEN in tail else tail
+    cut = len(body) - OLD_HEAD_CHARS - OLD_TAIL_CHARS
+    if cut > 100:  # shortening a result barely over the limit would save nothing
+        body = body[:OLD_HEAD_CHARS] + SHORTENED.format(n=cut) + body[-OLD_TAIL_CHARS:]
+    return body + loaded
+
+
+def request_view(messages: list[dict], body_chars: dict[int, int], keep: int = KEEP_FULL_STEPS) -> list[dict]:
+    """The messages as sent: tool results of the last `keep` steps (assistant replies with tool calls) in full, older
+    ones shortened (SWE-agent: collapsing observations older than 5 steps scored 18.0% vs 15.0% for the full history;
+    our late requests got slow and one run hit the watchdog at 585 s). The system and task messages, assistant
+    messages and their tool calls, and user notes are never changed. A copy: the stored history stays complete.
+    body_chars maps a tool message's index to the length of its result before the closing text."""
+    steps = [i for i, m in enumerate(messages) if m["role"] == "assistant" and m.get("tool_calls")]
+    if len(steps) <= keep:
+        return messages
+    first_full = steps[-keep]
+    return [dict(m, content=short_result(m["content"], body_chars[i]))
+            if i < first_full and m["role"] == "tool" and i in body_chars else m
+            for i, m in enumerate(messages)]
+
+
+log = support.log
+AGENT_DIR = pathlib.Path(__file__).resolve().parent  # holds the helpers package; on the scripts' import path too
+
+
+def run_seed() -> int | None:
+    """The harness's QFBENCH_SEED as an integer, sent with every request (rule 4: pin the seed where the API
+    supports it); None when it is unset or not a number."""
+    try:
+        return int(os.environ["QFBENCH_SEED"])
+    except (KeyError, ValueError):
+        return None
+
+
+HELPER_IMPORT = re.compile(r"^\s*from\s+helpers\.(\w+)\s+import\s+(?:\(([^)]*)\)|([^\n#]+))", re.M)
+
+
+def save_trace(messages: list[dict], workdir: pathlib.Path) -> None:
+    """Development only, off unless AGENT_TRACE_DIR is set (never on the platform): the full message history as
+    trace.json and the work directory's scripts under scripts/, so a run's code can be read after the container
+    is gone. Never raises."""
+    folder = os.environ.get("AGENT_TRACE_DIR")
+    if not folder:
+        return
+    try:
+        root = pathlib.Path(folder)
+        (root / "scripts").mkdir(parents=True, exist_ok=True)
+        (root / "trace.json").write_text(json.dumps(messages, indent=1, default=str), encoding="utf-8")
+        for script in workdir.glob("*.py"):
+            (root / "scripts" / script.name).write_text(script.read_text(encoding="utf-8", errors="replace"),
+                                                        encoding="utf-8")
+    except Exception as exc:
+        log(f"trace not saved: {type(exc).__name__}: {exc}")
+
+
+def helpers_used(workdir: pathlib.Path) -> str:
+    """4_4, for monitoring only: 'options.bs_price, risk.var_historical' from the from-imports of the scripts in the
+    work directory at the end of the run, so a run's log shows whether the loaded helpers were used."""
+    used: set[str] = set()
+    try:
+        for script in workdir.glob("*.py"):
+            for group, inside, line in HELPER_IMPORT.findall(script.read_text(encoding="utf-8", errors="replace")):
+                names = (inside or line).replace("\n", " ").split(",")
+                used.update(f"{group}.{n.split(' as ')[0].strip()}" for n in names if n.strip())
+    except OSError:
+        pass
+    return ", ".join(sorted(used))
+
+
+HELPER_FRAME = re.compile(r'File "[^"]*/helpers/(\w+)\.py", line \d+, in (\w+)')
+
+
+def log_helper_error(exc: Exception) -> None:
+    """4_4, for monitoring only: a failed run whose traceback passes through the helpers package is logged with the
+    helper function and the error's last line, so the logs show helper misuse or helper bugs."""
+    text = str(exc)
+    frames = HELPER_FRAME.findall(text)
+    if frames:
+        group, function = frames[-1]
+        last = next((line for line in reversed(text.splitlines()) if line.strip()), "")[:160]
+        log(f"helper error: {group}.{function}: {last}")
+
+
+def usage_counts(response) -> tuple[int | None, int | None]:
+    """(completion tokens, reasoning tokens) of a reply from response.usage; None for what the route did not send."""
+    usage = getattr(response, "usage", None)
+    completion = getattr(usage, "completion_tokens", None) if usage is not None else None
+    details = getattr(usage, "completion_tokens_details", None) if usage is not None else None
+    if isinstance(details, dict):
+        reasoning = details.get("reasoning_tokens")
+    else:
+        reasoning = getattr(details, "reasoning_tokens", None) if details is not None else None
+    return (completion if isinstance(completion, int) else None,
+            reasoning if isinstance(reasoning, int) else None)
+
+
+def usage_line(completion: int | None, reasoning: int | None, finish) -> str:
+    """'usage: 812 tokens (530 reasoning), finish tool_calls'; the parts the route did not report are left out."""
+    if completion is None:
+        size = "unknown tokens" if reasoning is None else f"unknown tokens ({reasoning} reasoning)"
+    else:
+        size = f"{completion} tokens" + (f" ({reasoning} reasoning)" if reasoning is not None else "")
+    return f"usage: {size}, finish {finish}"
+
+
+def reasoning_settings() -> dict:
+    """The reasoning switches sent with every request: low effort, and a cap on the thinking tokens (the route
+    enforces it; without it 36 of 154 replies in twelve runs of version 02 hit the 4,000-token limit).
+    AGENT_LOW_EFFORT=0 turns low effort off; AGENT_REASONING_BUDGET overrides the cap, 0 sends none."""
+    kwargs: dict = {}
+    if os.environ.get("AGENT_LOW_EFFORT", "1") != "0":
+        kwargs["low_effort"] = True
+    body: dict = {}
+    try:
+        budget = int(os.environ.get("AGENT_REASONING_BUDGET", str(REASONING_BUDGET)))
+    except ValueError:
+        budget = 0
+    if budget > 0:
+        kwargs["reasoning_budget"] = budget
+        body["reasoning_budget"] = budget
+    if kwargs:
+        body["chat_template_kwargs"] = kwargs
+    return body
+
+
+def helpers_enabled() -> bool:
+    """AGENT_HELPERS=none removes the helper cards and load_helpers (for with-and-without comparisons)."""
+    return os.environ.get("AGENT_HELPERS", "all").strip().lower() != "none"
+
+
+class Library:
+    """Two-level skills and helpers. The prompt shows level 1 (one card each); the model calls load_skill(name) or
+    load_helpers(group) to get level 2. The loaded text is queued and added to that step's tool results after the
+    usual cut, so it reaches the next request in full; the total is capped at LOAD_BUDGET_CHARS."""
+
+    def __init__(self) -> None:
+        _, _, self.cards, self.bodies = support.load_skills()
+        self.helpers = None
+        if helpers_enabled():
+            try:
+                import helpers
+
+                self.helpers = helpers
+            except Exception as exc:  # a broken helper package must not stop the run
+                log(f"helpers unavailable: {type(exc).__name__}: {exc}")
+        self.queue: list[str] = []
+        self.loaded: list[str] = []
+        self.used = 0
+
+    def _add(self, key: str, title: str, text: str) -> str:
+        if key in self.loaded:
+            return f"{title} is already loaded (see its text in an earlier step)"
+        if self.used + len(text) > LOAD_BUDGET_CHARS:
+            raise ValueError(f"load budget used ({self.used} of {LOAD_BUDGET_CHARS} characters): load only what the "
+                             "task needs")
+        self.used += len(text)
+        self.loaded.append(key)
+        self.queue.append(f"=== {title} ===\n{text}")
+        log(f"model loaded {key}")
+        return f"{title} loaded ({len(text)} characters); its full text follows this step's results"
+
+    def load_skill(self, name: str) -> str:
+        """Load a skill's full text by its card name."""
+        if name not in self.bodies:
+            raise ValueError(f"no skill {name!r}; skills: {', '.join(sorted(self.bodies))}")
+        return self._add(f"skill:{name}", f"SKILL {name}", support.shown(self.bodies[name]))
+
+    def load_helpers(self, group: str) -> str:
+        """Load a helper group's function list and usage line by its card name."""
+        if self.helpers is None:
+            raise ValueError("helpers are not available in this run")
+        if group not in self.helpers.GROUPS:
+            raise ValueError(f"no helper group {group!r}; groups: {', '.join(self.helpers.GROUPS)}")
+        return self._add(f"helpers:{group}", f"HELPERS {group}", self.helpers.index(group))
+
+    def take(self) -> str:
+        """The queued level-2 text, emptied."""
+        text = "\n\n".join(self.queue)
+        self.queue.clear()
+        return text
+
+    def cards_block(self) -> str:
+        """Level 1 for the prompt: the skill cards and the helper-group cards."""
+        parts = []
+        if self.bodies:
+            parts.append("SKILL CARDS (method guidance; load_skill gives the full text):\n"
+                         + "\n".join(f"- {name}: {desc}" for name, desc in self.cards))
+        if self.helpers is not None:
+            parts.append("HELPER GROUP CARDS (tested functions; load_helpers lists a group's functions with a "
+                         "usage line):\n" + self.helpers.cards())
+        if not parts:
+            return ""
+        how = ("\n\nSKILLS AND HELPERS: below are one-line cards. In call 1, in the same reply as your input "
+               "inspection, load the ones this task needs (usually one skill and one or two helper groups); the full "
+               "text arrives with that step's results. Load nothing that does not fit.")
+        if self.helpers is not None:
+            how += (" Import helpers in your scripts with `from helpers.<group> import <function>`. Every convention "
+                    "is an argument: pass the one the task states. When the task gives its own formula, the formula "
+                    "wins over a helper. If the task allows only certain libraries (for example the standard "
+                    "library), do not use helpers.")
+        return how + "\n" + "\n\n".join(parts)
+
+
+def preload(library: Library, instruction: str) -> None:
+    """Choose the skill and helper groups that fit the task and queue their text for after call 1, as if the model
+    had loaded them itself. With the same texts in the first message, Super wrote the whole solution at once and most
+    replies hit the token limit; when it loaded them itself after its first look at the inputs, it kept working in
+    small steps. AGENT_PRELOAD="skill:x,helpers:y" names them (experiments); otherwise BM25 picks them (retrieve.py),
+    unless AGENT_RETRIEVE=0. A skill that does not clearly win is not loaded: the two best are named instead."""
+    chosen = [p.strip() for p in os.environ.get("AGENT_PRELOAD", "").split(",") if p.strip()]
+    candidates: list[str] = []
+    if not chosen and os.environ.get("AGENT_RETRIEVE", "1") != "0":
+        import retrieve
+
+        cards = dict(library.cards)
+        skills = {name: f"{cards.get(name, '')}\n{support.indexed(body)}" for name, body in library.bodies.items()}
+        groups = {}
+        if library.helpers is not None:
+            card_line = {line.split(":", 1)[0].strip("- ").strip(): line
+                         for line in library.helpers.cards().splitlines() if ":" in line}
+            groups = {g: card_line.get(g, "") + "\n" + library.helpers.index(g) for g in library.helpers.GROUPS}
+        load_skills, load_groups, candidates = retrieve.pick(instruction, skills, groups)
+        chosen = [f"skill:{s}" for s in load_skills] + [f"helpers:{g}" for g in load_groups]
+    for item in chosen:
+        kind, _, name = item.partition(":")
+        try:
+            library.load_skill(name) if kind == "skill" else library.load_helpers(name)
+        except Exception as exc:
+            log(f"preload {item} failed: {exc}")
+    log(f"picked for after call 1: {', '.join(library.loaded) or 'nothing'}"
+        + (f"; candidate skills: {', '.join(candidates)}" if candidates else ""))
+    if library.queue:
+        library.queue.insert(0, "Picked for this task by matching its text and loaded for you (do not load them "
+                                "again; load another skill or helper group only if the task needs it).")
+    if candidates and load_skills:
+        library.queue.append(f"ALSO CLOSE: skill {' or '.join(candidates)}. If the loaded skill does not fit the "
+                             "task, load this one with load_skill.")
+    elif candidates:
+        library.queue.append(f"SKILLS THAT MAY FIT: {' or '.join(candidates)}. Load the one that fits with "
+                             "load_skill.")
+
+
+# --- the tools the model sees (OpenAI function schemas) ---
+
+# 4_8: the model sees the tool names and argument keys of its training data (OpenCode/Claude Code style write, edit,
+# read, grep and finish; NeMo-Skills' stateful_python_code_exec); its agent RL rewarded exact names and keys. Inside
+# the harness (logs, notes logic, tests) the old names stay; outward() and inward_call() translate at the boundary,
+# and the old names are still accepted.
+OUTWARD_NAMES = {"write_file": "write", "edit_file": "edit", "read_file": "read", "search_file": "grep",
+                 "final_answer": "finish", "python": "stateful_python_code_exec"}
+INWARD_NAMES = {v: k for k, v in OUTWARD_NAMES.items()}
+OUTWARD_KEYS = {"path": "file_path", "old_text": "old_string", "new_text": "new_string", "answer": "message"}
+OUTWARD_TOOL_KEYS = {"search_file": {"text": "pattern"}}  # keys renamed for one tool only
+OUTWARD_TEXT = [(re.compile(r"\bwrite_file\b"), "write"), (re.compile(r"\bedit_file\b"), "edit"),
+                (re.compile(r"\bread_file\b"), "read"), (re.compile(r"\bsearch_file\b"), "grep"),
+                (re.compile(r"\bfinal_answer\b"), "finish"),
+                (re.compile(r"\bpython\(code\)"), "stateful_python_code_exec(code)"),
+                (re.compile(r"\bold_text\b"), "old_string"), (re.compile(r"\bnew_text\b"), "new_string")]
+
+
+def outward(text: str) -> str:
+    """Harness text as the model sees it: tool names and argument keys in the trained form."""
+    for pattern, new in OUTWARD_TEXT:
+        text = pattern.sub(new, text)
+    return text
+
+
+def tool_keys(internal: str) -> dict[str, str]:
+    return {**OUTWARD_KEYS, **OUTWARD_TOOL_KEYS.get(internal, {})}
+
+
+def outward_specs(specs: list[dict]) -> list[dict]:
+    """The tool list as sent: trained names, argument keys and wording."""
+    out = []
+    for spec in specs:
+        fn = spec["function"]
+        keys = tool_keys(fn["name"])
+        params = fn["parameters"]
+        props = {keys.get(k, k): dict(v, description=outward(v.get("description", ""))) if "description" in v else v
+                 for k, v in params["properties"].items()}
+        out.append({"type": "function", "function": {
+            "name": OUTWARD_NAMES.get(fn["name"], fn["name"]), "description": outward(fn["description"]),
+            "parameters": dict(params, properties=props, required=[keys.get(k, k) for k in params["required"]])}})
+    return out
+
+
+def inward_call(name: str, raw):
+    """(internal tool name, arguments) for a call in the trained form; old names and keys pass through."""
+    internal = INWARD_NAMES.get(name, name)
+    try:
+        args = json.loads(raw or "{}")
+    except ValueError:
+        return internal, raw  # cut or broken: handled as before
+    if not isinstance(args, dict):
+        return internal, raw
+    back = {v: k for k, v in tool_keys(internal).items()}
+    return internal, {back.get(k, k) if back.get(k, k) not in args else k: v for k, v in args.items()}
+
+
+def _fn(name: str, description: str, properties: dict, required: list[str]) -> dict:
+    return {"type": "function", "function": {"name": name, "description": description, "parameters": {
+        "type": "object", "properties": properties, "required": required}}}
+
+
+PATH = {"type": "string", "description": "File path; a relative path is taken from the work directory."}
+RUN = {"type": "boolean", "description": "A .py script is run after the change (as run_file) and its output returned "
+                                         "in the same result; run=false skips the run.", "default": True}
+TOOL_SPECS = {
+    "write_file": _fn(
+        "write_file",
+        "Create a new file with the given content. A .py file is then run in full Python and its output (or its "
+        "traceback) is returned, so writing and running cost one call. At most 8,000 "
+        "characters (about 200 lines) per call: write a longer script in parts with append_file. An existing .py "
+        "script is replaced; to fix part of it, edit_file is cheaper. Scripts "
+        "go in the work folder, not the output folder. Save each output file in the section that computes it, so "
+        "partial work counts.",
+        {"path": PATH, "content": {"type": "string", "description": "The text of the file (at most 8,000 characters)."},
+         "run": RUN},
+        ["path", "content"]),
+    "append_file": _fn(
+        "append_file",
+        "Append content to the end of a file (created if missing). Use it to write a long script in sections over "
+        "several replies, at most 8,000 characters (about 200 lines) per call. A .py file then runs only the new "
+        "lines, with the variables, functions and imports of the earlier lines kept from its last successful run "
+        "(an edit of an earlier line runs the whole script), and its output is returned. Save each output file in "
+        "the section that computes it, so partial work counts.",
+        {"path": PATH, "content": {"type": "string",
+                                   "description": "The text to add at the end of the file (at most 8,000 characters)."},
+         "run": RUN},
+        ["path", "content"]),
+    "edit_file": _fn(
+        "edit_file",
+        "Replace old_text with new_text in an existing file. old_text must match the file exactly, indentation "
+        "included, and occur once (unless replace_all=true); differences in trailing spaces, quotes and dashes are "
+        "forgiven. An edit that would break a .py file that parses is refused. Returns the edited lines, numbered. A .py "
+        "file is then run and its output appended.",
+        {"path": PATH,
+         "old_text": {"type": "string", "description": "The exact text to replace, copied from the file."},
+         "new_text": {"type": "string", "description": "The text to put in its place."},
+         "replace_all": {"type": "boolean", "description": "Replace every occurrence of old_text.", "default": False},
+         "run": RUN},
+        ["path", "old_text", "new_text"]),
+    "run_file": _fn(
+        "run_file",
+        f"Run a Python script in full Python (the work directory is the current directory; the helpers package is "
+        f"importable) and return what it printed, or its traceback with the failing line if it fails. A script is "
+        f"stopped after {RUN_TIMEOUT_SEC} seconds.",
+        {"path": PATH}, ["path"]),
+    "python": _fn(
+        "python",
+        "A notebook: run Python code in a persistent session (imports and variables stay defined between calls) and "
+        "return what it printed, and the value of a final expression. Use it to look at the inputs and for small "
+        "calculations; the solution goes in script files (write_file, append_file, run=true). It is a restricted "
+        "interpreter: on failure it names only the failing top-level statement. run_file, edit_file, load_skill and "
+        "load_helpers can be called in it too.",
+        {"code": {"type": "string", "description": "The Python code to run."}}, ["code"]),
+    "read_file": _fn(
+        "read_file",
+        "Return numbered lines of a text file: lines offset+1 to offset+limit (at most 400). Use it to look at part "
+        "of a script before editing it. A script whose every line came from your own write_file and append_file calls "
+        "is not sent again from line 1 (your calls hold its text): use search_file or an offset.",
+        {"path": PATH,
+         "offset": {"type": "integer", "description": "Lines to skip from the start.", "default": 0},
+         "limit": {"type": "integer", "description": "How many lines to return.", "default": 200}},
+        ["path"]),
+    "search_file": _fn(
+        "search_file",
+        "Find code in a file: return the numbered lines that contain text (a plain, case-sensitive substring), each "
+        "with context lines around it (at most 30 matches). Use it to find a function, a variable, a key or an error "
+        "line before editing, instead of paging through a file with read_file.",
+        {"path": PATH,
+         "text": {"type": "string", "description": "The text to look for, for example \"def compute_\" or \"to_json\"."},
+         "context": {"type": "integer", "description": "Lines to show before and after each match.", "default": 2}},
+        ["path", "text"]),
+    "load_skill": _fn(
+        "load_skill",
+        "Load the full text of a skill (method guidance) by its card name. The text arrives with this step's results.",
+        {"name": {"type": "string", "description": "The skill's name as on its card."}}, ["name"]),
+    "load_helpers": _fn(
+        "load_helpers",
+        "Load a helper group's function list and usage line by its card name, so that your scripts can import its "
+        "functions (from helpers.<group> import <function>). The text arrives with this step's results.",
+        {"group": {"type": "string", "description": "The helper group's name as on its card."}}, ["group"]),
+    "final_answer": _fn(
+        "final_answer",
+        "Finish the task. Call it when the deliverables are saved in the output directory and your checks pass.",
+        {"answer": {"type": "string", "description": "A short closing note, for example \"done\"."}}, ["answer"]),
+}
+REFUSALS = (PermissionError, FileExistsError, toolbox.Refused, SyntaxError)  # the file was left as it was
+
+
+# Tolerant arguments (Aider: apply imperfect calls leniently), but never by guessing a meaning (SWE-agent: a misapplied
+# edit hurts more than a clear error). Names whose meaning is unambiguous are mapped; unknown fields that change
+# nothing are dropped and named in the result; fields that would change what the call does are refused. In one
+# FX carry run, five write_file calls in a row failed on their arguments and the model never saw why.
+# each alias lists the fields it can stand for, in order; the first one the tool has is used (write_file has no code
+# field, so its code is the file content: Super sent write_file(path, code) twice in a row in one FX carry run)
+ALIASES = {"contents": ("content",), "text": ("content",), "code": ("content",), "source": ("code", "content"),
+           "file_path": ("path",), "filepath": ("path",), "filename": ("path",), "file": ("path",),
+           "old_str": ("old_text",), "new_str": ("new_text",), "pattern": ("text",), "query": ("text",)}
+MEANING_FIELDS = {"mode", "append", "overwrite", "insert_line", "line", "start_line", "end_line"}
+
+
+def normalize_arguments(name: str, args: dict) -> tuple[dict, list[str], str]:
+    """(arguments, ignored field names, refusal text or "") for one tool call."""
+    params = set(TOOL_SPECS[name]["function"]["parameters"]["properties"]) if name in TOOL_SPECS else set()
+    if not params:
+        return args, [], ""
+    def field(key: str) -> str:
+        if key in params:
+            return key
+        return next((f for f in ALIASES.get(key, ()) if f in params), key)
+
+    out: dict = {}
+    for key in sorted(args, key=lambda k: k not in params):  # the tool's own field names win over aliases
+        target = field(key)
+        if target in params and target not in out:
+            out[target] = args[key]
+    extra = [key for key in args if field(key) not in params]
+    changing = [key for key in extra if key in MEANING_FIELDS]
+    if changing:
+        shown = sorted(tool_keys(name).get(k, k) for k in params)  # 4_8: the keys as the model sees them
+        return args, [], (f"{name} has no field {', '.join(changing)}; its fields are {', '.join(shown)}. "
+                          "To add to a file use append_file; to change part of one use edit_file.")
+    return out, extra, ""
+
+
+def as_bool(value) -> bool:
+    return value.strip().lower() in {"true", "1", "yes"} if isinstance(value, str) else bool(value)
+
+
+class Toolset:
+    """Runs one tool call: returns the result text for the model and logs '[smol] tool <name> <path> <outcome>'."""
+
+    def __init__(self, task_dir: pathlib.Path, workdir: pathlib.Path, library: Library,
+                 out: pathlib.Path | None = None) -> None:
+        self.fns = toolbox.make_tools(task_dir, workdir, RUN_TIMEOUT_SEC, (str(AGENT_DIR),), out)
+        run_file = self.fns["run_file"]
+
+        def run_in_time(path, timeout=None):
+            """4_6: a script run never outlasts the unit. In a train run of 4_5 a rerun took the Black-Scholes
+            example past the 585 s watchdog: the run stops while RUN_RESERVE_SEC remain, so the loop can still end
+            with the outputs saved so far."""
+            left = HARD_UNIT_SEC - WATCHDOG_MARGIN_SEC - RUN_RESERVE_SEC - (time.monotonic() - PROCESS_START)
+            if left < 5:
+                raise TimeoutError("run_file: not run: too little time is left in this task; the outputs already "
+                                   "saved are kept. Call final_answer.")
+            return run_file(path, timeout=min(float(timeout or RUN_TIMEOUT_SEC), RUN_TIMEOUT_SEC, left))
+
+        self.fns["run_file"] = run_in_time
+        self.library = library
+        self.ran_ok = False  # a script has run to the end at least once (run=true or run_file)
+        self.workdir = workdir
+        self.script: pathlib.Path | None = None  # the last .py file written, appended or edited (for the cut note)
+        session = {"open": self.fns["open"], "run_file": self.fns["run_file"], "edit_file": self.fns["edit_file"]}
+        if library.bodies:
+            session["load_skill"] = library.load_skill
+        if library.helpers is not None:
+            session["load_helpers"] = library.load_helpers
+        self.notebook = Notebook(session)
+        self.impl = {"write_file": self.fns["write_file"], "append_file": self.fns["append_file"],
+                     "edit_file": self.fns["edit_file"], "run_file": self.fns["run_file"],
+                     "python": self.notebook, "read_file": self.fns["read_file"],
+                     "search_file": self.fns["search_file"], "load_skill": library.load_skill,
+                     "load_helpers": library.load_helpers, "final_answer": lambda answer="done": "Finished."}
+        self.names = [n for n in TOOL_SPECS if not (n == "load_skill" and not library.bodies)
+                      and not (n == "load_helpers" and library.helpers is None)]
+
+    def specs(self) -> list[dict]:
+        return [TOOL_SPECS[n] for n in self.names]
+
+    def python(self, args: dict) -> str:
+        code = args.get("code")
+        if not isinstance(code, str) or set(args) - {"code"}:
+            log("tool python - error (bad arguments)")
+            return f"ERROR: python(code): pass the code as one string argument named code; got {sorted(args)}"
+        size = f"{len(code.splitlines())} lines, {len(code)} characters"
+        ok, text = self.notebook(code)
+        if ok:
+            log(f"tool python - {size} ok")
+        else:
+            reason = text.split("ERROR: ", 1)[-1]
+            log(f"tool python - {size} error: {reason[:160]!r}")
+        return text
+
+    def call(self, name: str, raw_arguments) -> str:
+        if name not in self.names:
+            log(f"tool {name} - error (unknown tool)")
+            return f"ERROR: there is no tool {name!r}; tools: {', '.join(self.names)}."
+        try:
+            args = raw_arguments if isinstance(raw_arguments, dict) else json.loads(raw_arguments or "{}")
+            if not isinstance(args, dict):
+                raise ValueError("not a JSON object")
+        except ValueError as exc:
+            log(f"tool {name} - error (arguments not JSON)")
+            return (f"ERROR: the arguments of {name} were not a complete JSON object ({exc}); nothing was done. "
+                    "If your reply was long, it was probably cut at the token limit: write less per call.")
+        args, ignored, problem = normalize_arguments(name, args)
+        if problem:  # a field that would change the call's meaning: refused, never guessed
+            log(f"tool {name} - error (bad arguments: {problem})")
+            return f"ERROR: {problem} Nothing was done."
+        note = f"\n(ignored argument(s): {', '.join(ignored)})" if ignored else ""
+        if ignored:
+            log(f"tool {name} - ignored argument(s) {ignored}")
+        if name == "python":
+            return self.python(args) + note
+        return self.call_checked(name, args) + note
+
+    def call_checked(self, name: str, args: dict) -> str:
+        # 4_4: a .py script runs unless the call says run=false; a defaulted run is skipped silently for other files
+        asked = "run" in args
+        run = as_bool(args.pop("run", True)) if name in {"write_file", "append_file", "edit_file"} else False
+        if asked and not run:
+            log(f"tool {name}: run=false given")
+        if "replace_all" in args:
+            args["replace_all"] = as_bool(args["replace_all"])
+        fn = self.impl[name]
+        target = str(args.get("path") or args.get("name") or args.get("group") or "-")
+        try:
+            inspect.signature(fn).bind(**args)
+        except TypeError as exc:
+            keys = tool_keys(name)  # 4_8: the keys as the model sees them
+            params = ", ".join(keys.get(k, k) for k in TOOL_SPECS[name]["function"]["parameters"]["properties"])
+            got = ", ".join(sorted(keys.get(k, k) for k in args)) or "none"
+            log(f"tool {name} {target} error (bad arguments: got {got}; {exc})")
+            return (f"ERROR: {name} takes ({params}), run included where listed; it received ({got}): {exc}. "
+                    "Nothing was done.")
+        try:
+            result = str(fn(**args))
+            self.ran_ok = self.ran_ok or name == "run_file"
+            if name in ("write_file", "append_file", "edit_file") and target.endswith(".py"):
+                path = pathlib.Path(target)
+                self.script = path if path.is_absolute() else self.workdir / path
+        except REFUSALS as exc:
+            log(f"tool {name} {target} refused: {str(exc)[:160]!r}")
+            return f"REFUSED: {exc}"
+        except Exception as exc:
+            log(f"tool {name} {target} error ({type(exc).__name__}): {str(exc)[:160]!r}")
+            log_helper_error(exc)
+            return f"ERROR: {type(exc).__name__}: {exc}" if not isinstance(exc, toolbox.ScriptFailed) else f"ERROR: {exc}"
+        if not run:
+            log(f"tool {name} {target} ok" + ("; pointed to the model's own calls" if name == "read_file"
+                                             and "\nNothing was read." in result else ""))
+            if name in ("write_file", "append_file") and target.endswith(".py"):
+                # FX carry appended nine sections without running any, then ran out of time at the first run
+                return result + NOT_RUN_NOTE
+            return result
+        if not target.endswith(".py"):
+            log(f"tool {name} {target} ok" + ("; run skipped (not .py)" if asked else ""))
+            return result + ("\n(run=true ignored: only .py scripts are run)" if asked else "")
+        try:
+            output = self.fns["run_file"](target)
+        except REFUSALS as exc:
+            log(f"tool {name} {target} ok; run refused")
+            return f"{result}\nThe run was refused: {exc}"
+        except Exception as exc:
+            log(f"tool {name} {target} ok; run error ({type(exc).__name__})")
+            log_helper_error(exc)
+            return f"{result}\n--- run of {pathlib.Path(target).name} failed ---\nERROR: {exc}"
+        self.ran_ok = True
+        log(f"tool {name} {target} ok; run ok")
+        return f"{result}\n--- output of {pathlib.Path(target).name} ---\n{output}"
+
+
+def start_watchdog(task_dir: pathlib.Path, out: pathlib.Path, seconds: float) -> threading.Timer:
+    """End the process shortly before the hard cap, whatever is running (a run of version 3_8 reached 643 s against a
+    600 s cap: the time check only ran between steps). The outputs saved so far stay; the canary sweep runs first."""
+    def fire() -> None:
+        log(f"watchdog: {seconds:.0f}s reached; ending the run with the outputs saved so far")
+        try:
+            support.load_canary(task_dir)
+            support.sweep_output(out)
+        except Exception:
+            pass
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
+
+    timer = threading.Timer(max(1.0, seconds), fire)
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+def run(task_dir: pathlib.Path, out: pathlib.Path) -> int:
+    missing = [k for k in ("MODEL_ENDPOINT", "MODEL_TOKEN", "MODEL_NAME") if not os.environ.get(k)]
+    if missing:
+        log(f"missing environment: {', '.join(missing)}; no model call made")
+        return 0
+    WATCHDOG.append(start_watchdog(task_dir, out, HARD_UNIT_SEC - WATCHDOG_MARGIN_SEC
+                                   - (time.monotonic() - PROCESS_START)))
+    import openai
+
+    calls = {"n": 0, "seed": run_seed(), "retry_wait": 0.0}
+    client = openai.OpenAI(base_url=os.environ["MODEL_ENDPOINT"].rstrip("/") + "/v1", api_key=os.environ["MODEL_TOKEN"],
+                           max_retries=0, timeout=300)  # an SDK retry would cost a request slot
+    settings = {"model": os.environ["MODEL_NAME"], "max_tokens": MAX_OUTPUT_TOKENS,
+                "temperature": float(os.environ.get("AGENT_TEMPERATURE", "1.0")), "top_p": 0.95,
+                "extra_body": reasoning_settings()}
+
+    def request(messages: list[dict], tool_specs: list[dict]):
+        """Every model request goes through here: the cap, the seed, and no tool_choice (the route's default)."""
+        if calls["n"] >= MAX_REQUESTS:
+            raise RuntimeError("request budget used")
+        calls["n"] += 1
+        log(f"request {calls['n']}")
+        kwargs = dict(settings, messages=messages, tools=tool_specs)
+        if calls["seed"] is not None:  # the harness's seed, for reproducible reruns where the route honours it
+            try:
+                return send(seed=calls["seed"], **kwargs)
+            except openai.BadRequestError as exc:  # refused before admission: it used no request slot
+                log(f"the model route refused the request with a seed ({str(exc)[:120]}); continuing without it")
+                calls["seed"] = None
+        return send(**kwargs)
+
+    def send(**kwargs):
+        """4_15: one model request; a refusal for a transient reason (429, 5xx, a dropped connection) is retried after
+        a wait (the server's Retry-After when it sends one, else RETRY_WAITS), within RETRY_TOTAL_SEC per run and never
+        when the hard cap is near. A refused request was not served, so it does not count against MAX_REQUESTS."""
+        transient = (openai.RateLimitError, openai.InternalServerError, openai.APIConnectionError)
+        for attempt in range(len(RETRY_WAITS) + 1):
+            try:
+                return client.chat.completions.create(**kwargs)
+            except openai.APITimeoutError:
+                raise  # it may have been served: not retried
+            except transient as exc:
+                wait = RETRY_WAITS[min(attempt, len(RETRY_WAITS) - 1)]
+                try:
+                    wait = min(30.0, float(exc.response.headers.get("retry-after")))
+                except Exception:
+                    pass
+                left = HARD_UNIT_SEC - (time.monotonic() - PROCESS_START)
+                if (attempt >= len(RETRY_WAITS) or calls["retry_wait"] + wait > RETRY_TOTAL_SEC
+                        or left - wait < RETRY_RESERVE_SEC):
+                    raise
+                calls["retry_wait"] += wait
+                log(f"transient error ({type(exc).__name__}: {str(exc)[:80]}); retrying in {wait:.0f}s")
+                time.sleep(wait)
+
+    workdir = pathlib.Path(os.environ.get("AGENT_WORKDIR", "/tmp/t1_work"))
+    workdir.mkdir(parents=True, exist_ok=True)
+    os.chdir(workdir)
+    support.load_canary(task_dir)
+    instruction = support.scrub((task_dir / "instruction.md").read_text(encoding="utf-8"))
+    notes, used, _, _ = support.load_skills()
+    library = Library()
+    toolset = Toolset(task_dir, workdir, library, out)
+    log(f"always-on skills: {', '.join(used) or 'none'}; cards: {len(library.cards)} skills, "
+        f"{len(library.helpers.GROUPS) if library.helpers else 0} helper groups; tools: {', '.join(toolset.names)}")
+    task = (f"TASK SPECIFICATION:\n{instruction}\n\nINPUT FILES, by the paths to read them from (the task text may "
+            f"name other paths, such as /app/data/...; use these), with previews:\n"
+            f"{support.describe_inputs(task_dir)}\n\nWork directory: {workdir}\n"
+            f"Output directory for deliverables: {out} (the task text may write it as /output: same directory)")
+    system = SYSTEM_PROMPT.replace("{instructions}", INSTRUCTIONS + support.environment_note() + library.cards_block()
+                                   + (f"\n\nSKILLS THAT ALWAYS APPLY:\n{notes}" if notes else ""))
+    messages: list[dict] = [{"role": "system", "content": outward(system)}, {"role": "user", "content": task}]
+    preload(library, instruction)  # its text goes out with the results of call 1
+    input_names = frozenset(p.name for p in support.input_files(task_dir))  # never reported as missing outputs
+    start = time.monotonic()
+    state: dict = {"load_reminders": 0, "silent": 0, "outputs": None, "held": False, "salvage": None,
+                   "told_nothing_saved": False, "told_late": False, "budget_told": set(), "cuts": 0}
+    tokens = {"completion": 0, "reasoning": 0, "seconds": 0.0}  # totals over the replies (4_3, from 4_2)
+    named_files = support.named_outputs(instruction, input_names)  # in the task's order
+    body_chars: dict[int, int] = {}  # tool message index -> length of its result before the closing text
+
+    def cut_note() -> str:
+        """The lost-call note: with the state of the script being built when there is one, else CUT_NOTE."""
+        script = toolset.script
+        if script is None or not script.is_file():
+            return CUT_NOTE
+        lines, last_line = toolbox.script_state(script)
+        return CUT_SCRIPT_NOTE.format(name=script.name, lines=lines, last=last_line or "(blank)")
+
+    def closing(cut: bool, no_call: bool) -> str:
+        """What follows this step's results: the loaded text in full, then one system reminder. A cut reply whose
+        cut call was salvaged gets no cut note here: its tool result says what happened."""
+        loaded = library.take()
+        extra = LOADED_MARK + loaded if loaded else ""  # kept in full when its step's result is shortened
+        left = MAX_REQUESTS - calls["n"]
+        seconds = max(0, int(HARD_UNIT_SEC - 60 - (time.monotonic() - start)))  # the loop stops 60 s before the cap
+        note = f"\nSteps left: {left} of {MAX_REQUESTS}; about {seconds} s left."
+        due = [k for k in BUDGET_NOTES if left <= k and k not in state["budget_told"]]
+        if due:  # only the most urgent one when several fall due at once
+            state["budget_told"].update(due)
+            note = BUDGET_NOTES[min(due)] + note
+            log(f"note: budget note at {left} requests left")
+        if (not library.loaded and state["load_reminders"] < LOAD_REMINDERS
+                and (library.bodies or library.helpers is not None)):
+            state["load_reminders"] += 1
+            note = LOAD_REMINDER + note
+            log(f"note: nothing loaded yet, reminder {state['load_reminders']} added")
+        if no_call and not cut:
+            note = NO_CALL_NOTE + note
+        if cut:
+            note = cut_note() + note
+            log("note: reply cut at the token limit")
+        if state["cuts"] >= CUT_STREAK:  # 4_4: write_file is held back from the next request
+            stem = toolset.script.stem if toolset.script is not None else "solve"
+            note = CUT_NO_WRITE.format(n=state["cuts"], stem=stem) + note
+            log(f"note: {state['cuts']} cut replies in a row; write_file not offered")
+        saved = support.output_state(out)
+        if saved and saved != state["outputs"]:  # the outputs changed in this step: check the plain facts
+            state["outputs"] = saved
+            problems = support.output_problems(out, instruction, input_names)
+            if problems:
+                note = OUTPUT_PROBLEMS.format(items="\n".join(f"- {p}" for p in problems)) + note
+                log(f"note: output check found {len(problems)} problem(s): {problems[:3]}")
+            else:
+                note = OUTPUT_OK.format(n=len(saved)) + (ALL_SAVED.format(n=len(named_files)) if named_files
+                                                          else "") + note
+                log(f"note: output check ok ({len(saved)} file(s))")
+        # The named-file count, only where it changes a decision (FX carry ran six sections that saved nothing, and
+        # the output check, which speaks only after a change, never said so): once after the first script run that
+        # left every named file unsaved, and once when few requests remain with files still missing.
+        missing = [name for name in named_files if not (out / name).exists()]
+        if named_files and toolset.ran_ok and len(missing) == len(named_files) and not state["told_nothing_saved"]:
+            state["told_nothing_saved"] = True
+            note = NOTHING_SAVED.format(n=len(named_files), names=", ".join(named_files), first=named_files[0]) + note
+            log("note: a script ran but no named file is saved yet")
+        if named_files and missing and MAX_REQUESTS - calls["n"] <= LATE_LEFT and not state["told_late"]:
+            state["told_late"] = True
+            note = LATE_MISSING.format(k=len(missing), n=len(named_files), names=", ".join(missing),
+                                       first=missing[0]) + note
+            log(f"note: {len(missing)} named file(s) still missing with few requests left")
+        script = toolset.script
+        if (named_files and missing and MAX_REQUESTS - calls["n"] <= RESCUE_LEFT and not state.get("told_rescue")
+                and script is not None):
+            kept = toolbox.kept_state(workdir, script)
+            if kept and kept.get("vars"):
+                state["told_rescue"] = True
+                shown = ", ".join(f"{name} ({kind})" for name, kind in list(kept["vars"].items())[:RESCUE_VARS]
+                                  if not name.startswith("_"))
+                note = RESCUE.format(k=len(missing), names=", ".join(missing), script=script.name, vars=shown) + note
+                log(f"note: rescue offered with {len(kept['vars'])} kept variable(s)")
+        return extra + REMINDER_OPEN + note + REMINDER_CLOSE
+
+    def finish_held() -> str | None:
+        """Hold the first final_answer once if a file the task names is missing, empty or does not open (a run that
+        ends there scores zero), while at least 3 requests and some time remain. Values are not judged here.
+        Returns the FINISH_HELD text, or None to let the run finish."""
+        if (state["held"] or MAX_REQUESTS - calls["n"] < 3
+                or time.monotonic() - start > HARD_UNIT_SEC - 120):
+            return None
+        fatal = [p for p in support.output_problems(out, instruction, input_names)
+                 if p.endswith(("is empty", "has a header but no rows")) or "are not saved yet" in p
+                 or "does not open" in p]
+        if not fatal:
+            return None
+        state["held"] = True
+        log(f"final_answer held back once: {fatal}")
+        return FINISH_HELD.format(items="\n".join(f"- {p}" for p in fatal))
+
+    def salvage(name: str, raw: str) -> tuple[str, str] | None:
+        """For a write_file/append_file call cut at the output limit: save the complete lines of its content (no
+        run). Returns (tool result, arguments for the history), or None when nothing could be saved."""
+        found = recover_cut_write(raw)
+        if found is None:
+            return None
+        path, kept = found
+        last = state["salvage"]
+        if last and last[0] == path and last[1] >= MAX_SALVAGES:
+            log(f"note: cut {name} to {path} not salvaged ({MAX_SALVAGES} salvages in a row already)")
+            return None
+        result = toolset.call(name, {"path": path, "content": kept})
+        if result.startswith(("REFUSED", "ERROR")):  # nothing saved: its message, and the cut note
+            return result, json.dumps({"path": path, "content": kept})
+        lines = kept.splitlines()
+        shown = next((line for line in reversed(lines) if line.strip()), "")
+        shown = shown if len(shown) <= 200 else shown[:200] + "..."
+        state["salvage_now"] = path
+        log(f"note: cut {name} salvaged {len(lines)} lines to {path}")
+        return (SALVAGED.format(tool=name, n=len(lines), path=path, line=shown),
+                json.dumps({"path": path, "content": kept}))
+
+    try:
+        while calls["n"] < MAX_REQUESTS:
+            if time.monotonic() - start > HARD_UNIT_SEC - 60:
+                log("time cap reached: stopping")
+                break
+            specs = toolset.specs()
+            if MAX_REQUESTS - calls["n"] <= FINISH_LEFT:  # 4_3: the finish phase
+                specs = [spec for spec in specs if spec["function"]["name"] in FINISH_TOOLS]
+            if state["cuts"] >= CUT_STREAK:  # 4_4: after repeated cuts, no whole-file writes
+                specs = [spec for spec in specs if spec["function"]["name"] != "write_file"]
+            sent = time.monotonic()
+            response = request(request_view(messages, body_chars), outward_specs(specs))
+            took = time.monotonic() - sent
+            choice = response.choices[0]
+            completion, reasoning = usage_counts(response)
+            tokens["completion"] += completion or 0
+            tokens["reasoning"] += reasoning or 0
+            tokens["seconds"] += took
+            log(usage_line(completion, reasoning, choice.finish_reason) + f", {took:.1f}s")
+            reply = choice.message
+            cut = choice.finish_reason == "length"
+            tool_calls = list(reply.tool_calls or [])
+            thought = getattr(reply, "reasoning_content", None) or (reply.model_extra or {}).get("reasoning_content")
+            # 4_9: under both names, as NVIDIA's evaluator replays it (newer vLLM reads "reasoning")
+            has_thought = isinstance(thought, str) and thought.strip()
+            assistant: dict = {"role": "assistant", "content": reply.content or "",
+                               **({"reasoning_content": thought, "reasoning": thought} if has_thought else {})}
+            if not tool_calls:
+                state["cuts"] = state["cuts"] + 1 if cut else 0
+                state["silent"] = 0 if cut else state["silent"] + 1
+                log(f"reply without a tool call ({len(reply.content or '')} characters of text; "
+                    f"finish_reason {choice.finish_reason})")
+                if state["silent"] >= SILENT_REPLIES:
+                    log(f"{SILENT_REPLIES} replies in a row without a tool call: stopping")
+                    break
+                state["salvage"] = None
+                # 4_9: no new user message (the chat template drops all earlier reasoning before the last user
+                # message): the reply is not kept, and the note replaces the closing reminder of the last message
+                last = messages[-1]
+                content = last["content"]
+                at = content.rfind(REMINDER_OPEN)
+                base = content[:at] if at >= 0 and content.endswith(REMINDER_CLOSE) else content
+                messages[-1] = dict(last, content=base + outward(closing(cut, no_call=True)))
+                continue
+            state["silent"] = 0
+            state["salvage_now"] = None
+            state["cuts"] = 0
+            history_calls, results, finished = [], [], False
+            for i, tc in enumerate(tool_calls):
+                call_id = tc.id or f"call_{calls['n']}_{i}"
+                sent_name, raw = tc.function.name, tc.function.arguments
+                name, args = inward_call(sent_name, raw)  # 4_8: internal name and keys
+                try:  # the route parses the history's arguments as JSON: a cut call goes back as {}
+                    json.loads(raw or "{}")
+                    history_raw, complete = raw or "{}", True
+                except ValueError:
+                    history_raw, complete = "{}", False
+                saved = None
+                if finished:
+                    log(f"tool {name} - skipped (after final_answer)")
+                    result = "Not run: final_answer came first."
+                elif cut and not complete and name in ("write_file", "append_file") \
+                        and (saved := salvage(name, raw)) is not None:
+                    result, history_raw = saved  # its complete lines were saved; nothing ran
+                elif name == "final_answer" and (held := finish_held()) is not None:
+                    log("tool final_answer - held")
+                    result = held
+                else:
+                    result = toolset.call(name, args)
+                    finished = name == "final_answer"
+                history_calls.append({"id": call_id, "type": "function",  # as the model sent it
+                                      "function": {"name": sent_name, "arguments": history_raw}})
+                results.append((call_id, cap_text(result)))
+            assistant["tool_calls"] = history_calls
+            messages.append(assistant)
+            if finished:
+                break
+            now = state.pop("salvage_now", None)
+            if now is None:
+                state["salvage"] = None
+            else:
+                last = state["salvage"]
+                state["salvage"] = (now, last[1] + 1 if last and last[0] == now else 1)
+            tail = outward(closing(cut and now is None, no_call=False))
+            for k, (call_id, text) in enumerate(results):
+                text = outward(text)
+                messages.append({"role": "tool", "tool_call_id": call_id,
+                                 "content": text + (tail if k == len(results) - 1 else "")})
+                body_chars[len(messages) - 1] = len(text)
+    finally:
+        log(f"helpers used by the scripts: {helpers_used(workdir) or 'none'}")  # 4_4: are the helpers used at all?
+        save_trace(messages, workdir)
+        log(f"requests used: {calls['n']}; elapsed {time.monotonic() - start:.0f}s; "
+            f"tokens: {tokens['completion']} completion ({tokens['reasoning']} reasoning), "
+            f"{tokens['seconds']:.0f}s waiting for the model; "
+            f"loaded: {', '.join(library.loaded) or 'nothing'}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Track 1 agent (native tool calling)")
+    parser.add_argument("verb", choices=["solve"])
+    parser.add_argument("--task-dir", required=True)
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args(argv)
+    task_dir, out = pathlib.Path(args.task_dir), pathlib.Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        return run(task_dir, out)
+    except Exception as exc:  # whatever was written is still scored; never exit with a traceback
+        log(f"stopped: {type(exc).__name__}: {exc}")
+        return 0
+    finally:
+        while WATCHDOG:  # the run ended in time: no exit is needed
+            WATCHDOG.pop().cancel()
+        try:
+            support.load_canary(task_dir)
+            support.sweep_output(out)
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

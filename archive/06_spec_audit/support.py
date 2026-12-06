@@ -1,0 +1,2341 @@
+"""Task-side helpers for the smolagents agent: input previews, offline skills, environment facts and canary safety.
+
+Copied from the archived first agent (archive/01_opencode_style_agent/agent.py), where they were tested; this module
+does not import that agent.
+"""
+from __future__ import annotations
+
+import csv
+import math
+import os
+import pathlib
+import re
+import statistics
+import sys
+
+
+def log(msg: str) -> None:
+    print(f"[smol] {msg}", file=sys.stderr, flush=True)
+
+
+SKIP_NAMES = {"card.toml", "manifest.json"}  # card.toml carries the canary: never show it to the model
+SKIP_DIRS = {"checks", "__pycache__"}
+PREVIEW_CHARS = 1200
+PREVIEW_TOTAL = 10000
+DEFAULT_TIMEOUT_SEC = 1800
+CANARY_GUIDS: set[str] = set()  # filled from the card at start; never logged or sent anywhere
+SKILLS_DIR = pathlib.Path(__file__).resolve().parent / "skills"
+PANDAS_ATTR_FALLBACK = {"T", "size", "count", "index", "values", "shape", "ndim", "dtype", "dtypes", "columns", "empty",
+                        "name", "std", "mean", "sum", "min", "max", "abs", "rank", "first", "last", "all", "any", "round",
+                        "diff", "shift", "copy", "apply", "map", "where", "mask", "loc", "iloc", "at", "iat", "axes"}
+
+
+def scrub(text: str) -> str:
+    """Remove canary lines/GUIDs before anything is shown to the model: an echoed canary in an
+    output file disqualifies the run, and some instruction.md files carry one in their header."""
+    kept = [ln for ln in text.splitlines() if "canary" not in ln.lower()]
+    text = "\n".join(kept)
+    for guid in CANARY_GUIDS:
+        text = text.replace(guid, "").replace(guid.upper(), "")
+    return text
+
+
+def load_canary(task_dir: pathlib.Path) -> None:
+    try:
+        import tomllib
+
+        card = tomllib.loads((task_dir / "card.toml").read_text(encoding="utf-8"))
+        guid = str(card.get("contamination", {}).get("canary_guid", "")).lower()
+        if guid:
+            CANARY_GUIDS.add(guid)
+    except Exception:
+        pass
+
+
+def card_timeout(task_dir: pathlib.Path) -> int:
+    """Read only [agent].timeout_sec from the card; nothing else from it is kept."""
+    try:
+        import tomllib
+
+        card = tomllib.loads((task_dir / "card.toml").read_text(encoding="utf-8"))
+        return int(card.get("agent", {}).get("timeout_sec", DEFAULT_TIMEOUT_SEC))
+    except Exception:
+        return DEFAULT_TIMEOUT_SEC
+
+
+def preview(path: pathlib.Path) -> str:
+    suffix = path.suffix.lower()
+    try:
+        if suffix == ".parquet":
+            import pandas as pd
+
+            df = pd.read_parquet(path)
+            return f"parquet shape={df.shape}\ndtypes:\n{df.dtypes.to_string()}\nhead:\n{df.head(5).to_string()}"
+        if suffix in {".csv", ".tsv", ".txt", ".md", ".json", ".toml", ".yaml", ".yml"}:
+            return path.read_text(encoding="utf-8", errors="replace")[:PREVIEW_CHARS]
+    except Exception as exc:  # preview is best effort
+        return f"(preview failed: {exc})"
+    return "(binary or unknown format)"
+
+
+def pandas_attr_names() -> set[str]:
+    try:
+        import pandas as pd
+
+        return {n for n in set(dir(pd.DataFrame)) | set(dir(pd.Series)) if not n.startswith("_")}
+    except Exception:
+        return PANDAS_ATTR_FALLBACK
+
+
+def table_columns(path: pathlib.Path) -> list[str]:
+    """Column names of a CSV/TSV (first row) or Parquet file; empty when they cannot be read cheaply."""
+    suffix = path.suffix.lower()
+    try:
+        if suffix in {".csv", ".tsv"}:
+            with path.open(newline="", encoding="utf-8", errors="replace") as fh:
+                return next(csv.reader(fh, delimiter="\t" if suffix == ".tsv" else ","), [])
+        if suffix in {".parquet", ".pqt"}:
+            import pyarrow.parquet as pq
+
+            return list(pq.read_schema(path).names)
+    except Exception:
+        pass
+    return []
+
+
+def environment_note() -> str:
+    """Facts about the libraries actually installed, probed at start-up, so the model does not call removed APIs.
+    Each library is probed on its own: a missing one only drops its own lines."""
+    import warnings
+
+    warnings.simplefilter("ignore")
+    versions: list[str] = []
+    removed: list[str] = []
+    extra = ""
+    try:
+        import numpy as np
+
+        versions.append(f"numpy {np.__version__}")
+        for gone, text in ((not hasattr(np, "trapz"), "np.trapz (use np.trapezoid)"),
+                           (not hasattr(np, "NaN"), "np.NaN (use np.nan)"),
+                           (not hasattr(np, "float_"), "np.float_ (use np.float64)"),
+                           (not hasattr(np, "math"), "np.math (use the math module: math.erf, math.exp)")):
+            if gone:
+                removed.append(text)
+    except Exception:
+        pass
+    try:
+        import pandas as pd
+
+        versions.append(f"pandas {pd.__version__}")
+        if not hasattr(pd.DataFrame, "append"):
+            removed.append("DataFrame.append (use pd.concat)")
+        if not hasattr(pd.DataFrame, "applymap"):
+            removed.append("DataFrame.applymap (use DataFrame.map)")
+        try:
+            pd.Series([1.0, None]).fillna(method="ffill")
+        except Exception:
+            removed.append("fillna(method=...) (use ffill or bfill)")
+        try:
+            pd.date_range("2020-01-31", periods=2, freq="M")
+        except Exception:
+            removed.append("the offset alias 'M' (use 'ME'; likewise 'Q' -> 'QE', 'Y' -> 'YE')")
+        if int(pd.__version__.split(".")[0]) >= 3:
+            extra = (" Chained assignment (df[a][b] = x) no longer modifies df: use df.loc[rows, col] = x. "
+                     "String columns have dtype str.")
+    except Exception:
+        pass
+    try:
+        import scipy
+        import scipy.integrate
+
+        versions.append(f"scipy {scipy.__version__}")
+        for gone, text in ((not hasattr(scipy.integrate, "simps"), "scipy.integrate.simps (use simpson)"),
+                           (not hasattr(scipy.integrate, "trapz"), "scipy.integrate.trapz (use trapezoid)")):
+            if gone:
+                removed.append(text)
+    except Exception:
+        pass
+    import importlib.metadata
+
+    for dist, label in (("statsmodels", "statsmodels"), ("scikit-learn", "scikit-learn"), ("arch", "arch"),
+                        ("pyarrow", "pyarrow")):
+        try:
+            versions.append(f"{label} {importlib.metadata.version(dist)}")
+        except Exception:
+            pass
+    if not versions:
+        return ""
+    text = (f"\n\nENVIRONMENT (probed in this image): Python {sys.version.split()[0]}, " + ", ".join(versions) + ". "
+            "These are the versions: do not spend a step checking them or the environment.")
+    if removed:
+        text += " Removed here, do not call: " + "; ".join(removed) + "."
+    return text + extra
+
+
+def input_clash_columns(task_dir: pathlib.Path) -> set[str]:
+    attrs = pandas_attr_names()
+    found: set[str] = set()
+    for path in sorted(task_dir.rglob("*")):
+        rel = path.relative_to(task_dir)
+        if path.is_file() and path.name not in SKIP_NAMES and not SKIP_DIRS & set(rel.parts):
+            found |= {c for c in table_columns(path) if c in attrs}
+    return found
+
+
+def input_files(task_dir: pathlib.Path, record: bool = True) -> list[pathlib.Path]:
+    """The task's input files (not the instruction, the card or the grader's files). 5_2: the folder is remembered
+    (record) so the output audit can read the inputs without a change to solve.py's call."""
+    global _TASK_DIR
+    if record:
+        _TASK_DIR = pathlib.Path(task_dir)
+    files = []
+    for path in sorted(task_dir.rglob("*")):
+        rel = path.relative_to(task_dir)
+        if path.is_file() and path.name not in SKIP_NAMES and not SKIP_DIRS & set(rel.parts) \
+                and path.name != "instruction.md":
+            files.append(path)
+    return files
+
+
+def describe_inputs(task_dir: pathlib.Path) -> str:
+    lines: list[str] = []
+    budget = PREVIEW_TOTAL
+    attrs = pandas_attr_names()
+    for path in sorted(task_dir.rglob("*")):
+        rel = path.relative_to(task_dir)
+        if not path.is_file() or path.name in SKIP_NAMES or SKIP_DIRS & set(rel.parts):
+            continue
+        if path.name == "instruction.md":
+            continue
+        # the full path: with paths relative to the task folder, Super guessed /app/data/... and /app/environment and
+        # lost requests to FileNotFoundError (fama-french, FX)
+        lines.append(f"- {path.as_posix()} ({path.stat().st_size} bytes)")
+        if budget > 0:
+            snippet = scrub(preview(path))[:min(PREVIEW_CHARS, budget)]
+            budget -= len(snippet)
+            lines.append("  " + snippet.replace("\n", "\n  "))
+        clash = [c for c in table_columns(path) if c in attrs]
+        if clash:
+            lines.append(f"  NOTE: column(s) {', '.join(clash)} collide with pandas attributes. Always read them as "
+                         "df['name'] and row['name'], never df.name or row.name (for example row.T is the transpose, not "
+                         "the column T).")
+    return "\n".join(lines)
+
+
+def parse_skill(skill_dir: pathlib.Path) -> tuple[dict[str, str], str]:
+    """SKILL.md = '---' frontmatter ('key: value' lines) then a body."""
+    raw = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    meta: dict[str, str] = {}
+    body = raw
+    if raw.startswith("---"):
+        _, front, body = raw.split("---", 2)
+        for line in front.strip().splitlines():
+            key, _, value = line.partition(":")
+            meta[key.strip().lower()] = value.strip()
+    return meta, body.strip()
+
+
+NOINDEX_OPEN, NOINDEX_CLOSE = "<!-- noindex -->", "<!-- /noindex -->"
+
+
+def shown(text: str) -> str:
+    """4_12: a skill's text as the model sees it (the noindex marker lines removed, their content kept)."""
+    return "\n".join(line for line in text.split("\n") if line.strip() not in (NOINDEX_OPEN, NOINDEX_CLOSE))
+
+
+def indexed(text: str) -> str:
+    """4_12: a skill's text for retrieval: noindex blocks left out, so paragraphs added later do not change which
+    skill BM25 picks."""
+    out, skip = [], False
+    for line in text.split("\n"):
+        if line.strip() == NOINDEX_OPEN:
+            skip = True
+        elif line.strip() == NOINDEX_CLOSE:
+            skip = False
+        elif not skip:
+            out.append(line)
+    return "\n".join(out)
+
+
+def skill_text(skill_dir: pathlib.Path, meta: dict[str, str], body: str) -> str:
+    """SKILL.md body, then playbook/*.md, then reference/*.md (a leading `keywords:` line is dropped)."""
+    parts = [f"## SKILL: {meta.get('name', skill_dir.name)} - {meta.get('description', '')}", body]
+    for sub in ("playbook", "reference"):
+        for path in sorted((skill_dir / sub).glob("*.md")):
+            lines = path.read_text(encoding="utf-8").splitlines()
+            if lines and lines[0].lower().startswith("keywords:"):
+                lines = lines[1:]
+            parts.append("\n".join(lines).strip())
+    return "\n\n".join(parts)
+
+
+def load_skills() -> tuple[str, list[str], list[tuple[str, str]], dict[str, str]]:
+    """Skills in two levels. Returns (always_text, always_names, cards, bodies): skills marked `always: true` in
+    full, a (name, description) card for every other skill, and those skills' full text for load_skill(). Files are
+    baked into the image; nothing here makes a model request.
+
+    AGENT_SKILLS is an evaluation switch: "all" (default) as above; "none" gives nothing; "name+name" gives exactly
+    those skills in full and no cards."""
+    forced = os.environ.get("AGENT_SKILLS", "all").strip().lower()
+    skill_dirs = sorted(p for p in SKILLS_DIR.glob("*") if (p / "SKILL.md").is_file())
+    always: list[tuple[str, str]] = []
+    cards: list[tuple[str, str]] = []
+    bodies: dict[str, str] = {}
+    for skill_dir in skill_dirs:
+        meta, body = parse_skill(skill_dir)
+        name = meta.get("name", skill_dir.name)
+        text = scrub(skill_text(skill_dir, meta, body))
+        if forced == "none":
+            continue
+        if forced != "all":
+            if skill_dir.name in forced.split("+"):
+                always.append((name, text))
+            continue
+        if meta.get("always", "").lower() == "true":
+            always.append((name, text))
+        else:
+            cards.append((name, meta.get("description", "")))
+            bodies[name] = text
+    return "\n\n".join(t for _, t in always), [n for n, _ in always], cards, bodies
+
+
+def sweep_output(out: pathlib.Path) -> int:
+    """Last line of defence: no canary GUID may appear in a deliverable. Any that does is blanked in place (same
+    length, so structured files stay readable). Returns how many files were changed."""
+    patterns = [re.compile(re.escape(g.encode("utf-8")), re.I) for g in CANARY_GUIDS]
+    changed = 0
+    for path in sorted(out.rglob("*")) if patterns else []:
+        if not path.is_file():
+            continue
+        try:
+            data = path.read_bytes()
+            new = data
+            for pattern in patterns:
+                new = pattern.sub(lambda m: b"0" * len(m.group(0)), new)
+            if new != data:
+                path.write_bytes(new)
+                changed += 1
+                log(f"canary found in {path.name}: blanked")
+        except OSError:
+            continue
+    return changed
+
+
+# --- Output checks run by the harness after each step: the model's own checks passed wrong outputs (R2E-Gym calls
+# this "low distinguishability"), so plain facts about the saved files are checked here and reported to it.
+# (Ported from agent version 3_6.)
+OUTPUT_PATH = re.compile(r"(?:/app/output|(?<![\w/])/output)/([A-Za-z0-9_.\-/]+\.[A-Za-z0-9]+)")
+SCORER_FILES = ("reward.json", "pytest_report.json")
+
+
+def _bad_numbers(value, where: str, found: list[str]) -> None:
+    """Collect NaN and infinite numbers (JSON allows them as NaN/Infinity) and empty values, with their key path."""
+    import math
+
+    if isinstance(value, float) and not math.isfinite(value):
+        found.append(f"{where} is {value}")
+    elif isinstance(value, dict):
+        if not value:
+            found.append(f"{where} is an empty object")
+        for key, inner in value.items():
+            _bad_numbers(inner, f"{where}.{key}" if where else str(key), found)
+    elif isinstance(value, list):
+        for i, inner in enumerate(value[:2000]):
+            _bad_numbers(inner, f"{where}[{i}]", found)
+    elif value is None or value == "":
+        found.append(f"{where} is {'null' if value is None else 'an empty string'}")
+
+
+OUTPUT_HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
+FILE_NAME = re.compile(r"`([A-Za-z0-9_.\-/]+\.(?:json|csv|parquet|png|txt|md|html|npy|npz|pkl|xlsx))`")
+_OUT_EXT = r"\.(?:json|csv|parquet|png|txt|html|npy|npz|pkl|xlsx)"
+BARE_FILE_NAME = re.compile(r"(?<![\w/`.])([A-Za-z0-9_\-]+" + _OUT_EXT + r")(?![\w`])")  # in an output-section heading
+BOLD_FILE_NAME = re.compile(r"\*\*([A-Za-z0-9_\-]+" + _OUT_EXT + r")\*\*")  # in an output section's lines
+
+
+def named_outputs(instruction: str, inputs: frozenset[str] = frozenset()) -> list[str]:
+    """The output files a task names: paths under /app/output or /output, and backticked file names inside a section
+    whose heading mentions outputs or deliverables (FX carry lists its 13 files in a "Required Output Files" table
+    with bare names, which the path pattern alone missed). 4_1: in the order of their first mention in the task, so
+    the notes can say which file to save first (the task usually lists them in the order they are computed)."""
+    found = [(m.start(), m.group(1)) for m in OUTPUT_PATH.finditer(instruction)
+             if "<" not in m.group(1) and "*" not in m.group(1)]
+    level, offset = None, 0
+    for line in instruction.splitlines(keepends=True):
+        heading = OUTPUT_HEADING.match(line.rstrip("\r\n"))
+        if heading:
+            depth, title = len(heading.group(1)), heading.group(2).lower()
+            if re.search(r"\boutputs?\b|deliverable", title) and not re.search(r"\binputs?\b", title):
+                level = depth if level is None or depth < level else level
+            elif level is not None and depth <= level:
+                level = None
+            if level is not None:  # 4_3: names in the headings themselves ("### File 1: `approximations.csv`",
+                # "### Output: `true_values.json`"); 4 of 12 train tasks name their outputs only there
+                found += [(offset + m.start(), m.group(1)) for m in FILE_NAME.finditer(line)]
+                # 5_7: bare file names in the heading ("### parity_check.csv", "### File 1: calibration.json",
+                # "### 2. baw_prices.csv"): 7 tasks named their outputs only so, and no output check ran on them
+                found += [(offset + m.start(1), m.group(1)) for m in BARE_FILE_NAME.finditer(line)]
+        elif level is not None:
+            found += [(offset + m.start(), m.group(1)) for m in FILE_NAME.finditer(line)]
+            found += [(offset + m.start(1), m.group(1)) for m in BOLD_FILE_NAME.finditer(line)]  # 5_7: **name.csv**
+        offset += len(line)
+    kept: list[str] = []
+    for _, name in sorted(found, key=lambda pair: pair[0]):
+        if name.startswith("/") and not name.startswith(("/app/output/", "/output/")):
+            continue  # a path elsewhere (an input under /app/data) is not an output
+        base = name.split("/")[-1]
+        if base not in SCORER_FILES and base not in inputs and base not in kept:  # inputs named in an output section
+            kept.append(base)
+    return kept
+
+
+# --- 4_1: saved JSON vs the task's own JSON example (ported from agent version 03_1, the reviewed versions where list
+# placeholders become []). A train run saved keys "1.0" where the task's example had "1", and failed. Key names and
+# types are compared; values never are.
+JSON_BLOCK = re.compile(r"```json\s*\n(.*?)```", re.S)
+JSON_NAME = re.compile(r"(?<![\w.\-])([A-Za-z0-9_.\-/]*[A-Za-z0-9_\-]\.json)\b")
+EXAMPLE_NAME_LINES = 8  # an example belongs to the last .json name in the lines just before it
+WILD_KEY = re.compile(r"<[^<>]+>|null")  # "<pair>" stands for any key; "..." as a key was read as "null"
+STRUCTURE_PER_FILE = 3  # findings reported per file, as for the other output problems
+NUMBER_PLACEHOLDER = r"(?:float|int|integer|number|numeric|double|decimal)\b"
+QUOTED_NUMBER = re.compile(r"<\s*" + NUMBER_PLACEHOLDER + r"[^<>]{0,30}>$", re.I)  # "<float>" in quotes (crypto)
+NUMERIC_TEXT = re.compile(r"\s*[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?\s*$")
+
+
+def json_templates(instruction: str, inputs: frozenset[str] = frozenset()) -> list[tuple[str | None, dict]]:
+    """The JSON examples of the task text (```json blocks), read leniently: <float>, <int>, ... stand for one value,
+    "<NAME>" keys for any key, {...} and [...] for any content, a list placeholder such as <list of floats> for any
+    list. Examples that still do not parse are skipped. Each comes with the output file it describes: the last .json
+    name (not an input) in the few lines before it, or None."""
+    import json
+
+    templates = []
+    previous = 0
+    for match in JSON_BLOCK.finditer(instruction):
+        before = "\n".join(instruction[previous:match.start()].splitlines()[-EXAMPLE_NAME_LINES:])
+        previous = match.end()
+        names = [n.split("/")[-1] for n in JSON_NAME.findall(before)]
+        names = [n for n in names if n not in inputs and n not in SCORER_FILES]
+        text = re.sub(r"//[^\n]*", "", match.group(1))
+        text = re.sub(r"\{\s*\.\.\.\s*\}", "{}", text)
+        text = re.sub(r"\[\s*\.\.\.\s*\]", "[]", text)
+        text = re.sub(r",\s*\.\.\.(?=\s*[\]}])", "", text)
+        text = re.sub(r"(?<![\"\w])<[^<>\"\n]{0,30}(?:object|dict|mapping|map)[^<>\"\n]{0,30}>(?![\"\w])", "{}",
+                      text, flags=re.I)  # 4_16: an object placeholder means any object, not one value
+        text = re.sub(r"(?<![\"\w])<[^<>\"\n]{0,30}(?:list|array|vector|matrix|series)[^<>\"\n]{0,30}>(?![\"\w])", "[]",
+                      text, flags=re.I)  # a list placeholder means any list, not one value
+        # 5_1: a number placeholder (<float>, <int>) stands for a number, so a saved "2190" (text) is reported
+        text = re.sub(r"(?<![\"\w])<\s*" + NUMBER_PLACEHOLDER + r"[^<>\"\n]{0,30}>(?![\"\w])", "0", text, flags=re.I)
+        text = re.sub(r"(?<![\"\w])<[^<>\"\n]{1,40}>(?![\"\w])", "null", text)
+        # 4_3: masked digits such as 0.0XXXXXX stand for one number (zero-coupon's example; it did not parse, so its
+        # "1" keys were never compared with the "1.0" keys a train run saved and failed on)
+        text = re.sub(r"(?<![\"\w.])-?\d*\.?\d*[Xx#]{2,}\w*(?![\"\w])", "0", text)
+        text = re.sub(r"\.\.\.", "null", text)
+        text = re.sub(r",(\s*[\]}])", r"\1", text)
+        try:
+            value = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(value, dict) and value:
+            templates.append((names[-1] if names else None, value))
+    return templates
+
+
+def _keys(keys) -> str:
+    keys = list(keys)
+    return ", ".join(repr(str(k)) for k in keys[:5]) + (f" (+{len(keys) - 5} more)" if len(keys) > 5 else "")
+
+
+# 5_11: 3 or more of the example's keys missing holds final_answer once (t1-lob-pc-signal, b5_v5_11_r1: the index0..30
+# keys were never saved and it finished with 18 requests left); one missing key can be a schematic name ("name").
+MISSING_HOLD_MIN = 3
+MISSING_KEYS_HOLD = "; save every key the example shows"
+
+
+def _shape_problems(template, value, where: str, found: list) -> None:
+    """Compare a saved value with the task's example: objects with their keys, lists, and single values. Saved keys
+    the example lacks are named only next to keys it has that are missing (a renamed key, "1.0" for "1"): the
+    examples often show only some keys, so extra keys alone are not a problem."""
+    if len(found) >= 10:
+        return
+    if isinstance(template, dict):
+        if not template:  # any object ({...} or <object> in the example): only the type is checked (4_16)
+            if not isinstance(value, dict):
+                found.append(f"{where} should be an object (as in the task's example), not {type(value).__name__}")
+            return
+        if not isinstance(value, dict):
+            found.append(f"{where} should be an object (as in the task's example), not {type(value).__name__}")
+            return
+        wild = [key for key in template if WILD_KEY.fullmatch(key)]
+        missing = [key for key in template if key not in wild and key not in value]
+        if missing:
+            extra = [] if wild else [key for key in value if key not in template]
+            found.append(f"{where}: key(s) of the task's example missing: {_keys(missing)}"
+                         + (f"; saved key(s) not in the example: {_keys(extra)} (use the example's key names)"
+                            if extra else "")
+                         + (MISSING_KEYS_HOLD if len(missing) >= MISSING_HOLD_MIN else ""))
+        for key, inner in template.items():
+            if key not in wild and key in value:
+                _shape_problems(inner, value[key], f"{where}.{key}", found)
+        if wild:
+            for key, inner in value.items():
+                if key not in template:
+                    _shape_problems(template[wild[0]], inner, f"{where}.{key}", found)
+    elif isinstance(template, list):
+        if not isinstance(value, list):
+            found.append(f"{where} should be a list (as in the task's example), not {type(value).__name__}")
+        elif template and value:
+            _shape_problems(template[0], value[0], f"{where}[0]", found)
+    elif isinstance(value, (dict, list)):
+        found.append(f"{where} should be a single value (as in the task's example), not "
+                     f"{'an object' if isinstance(value, dict) else 'a list'}")
+    elif isinstance(template, (int, float)) and not isinstance(template, bool) and isinstance(value, str):
+        found.append(f"{where} is text ({value[:20]!r}) where the task's example has a number")
+    elif isinstance(template, str) and QUOTED_NUMBER.match(template) and isinstance(value, str) \
+            and NUMERIC_TEXT.match(value):  # 5_1: the example writes the placeholder in quotes; a number is meant
+        found.append(f"{where} is text ({value[:20]!r}) where the task's example has a number")
+
+
+def json_structure(name: str, data, templates: list[tuple[str | None, dict]], only_json: bool = False) -> list[str]:
+    """Findings for one saved JSON file: compared with the example the task gives for this file name, or else with
+    an unnamed example that shares at least half its keys (03_1's rule; an FX run saved cip_deviations_bps per pair
+    and tenor where the task shows one number per pair). At most STRUCTURE_PER_FILE."""
+    own = [t for n, t in templates if n == name]
+    found: list[str] = []
+    if own:
+        best = max(own, key=lambda t: len(set(t) & set(data)) if isinstance(data, dict) else 0)
+    else:
+        loose = [t for n, t in templates if n is None]
+        if not loose or not isinstance(data, dict):
+            return []
+        best = max(loose, key=lambda t: len(set(t) & set(data)))
+        # 5_11: when the task names one JSON output, its unnamed example describes that file (t1-lob-pc-signal,
+        # b5_v5_11_r1: the example sat 14 lines below the results.json heading, the saved file had 10 of its 30 keys
+        # and the missing index0..index30 keys went unreported)
+        if not only_json and len(set(best) & set(data)) * 2 < len([k for k in best if not WILD_KEY.fullmatch(k)]):
+            return []  # this file is not the one the example describes
+    _shape_problems(best, data, name, found)
+    return found[:STRUCTURE_PER_FILE]
+
+
+def structure_problems(out: pathlib.Path, instruction: str, inputs: frozenset[str] = frozenset()) -> list[str]:
+    """The structure findings for every saved JSON file (output_problems reports them with its other checks)."""
+    import json
+
+    templates = json_templates(instruction, inputs)
+    json_outputs = [n for n in named_outputs(instruction, inputs) if n.lower().endswith(".json")] if templates else []
+    found: list[str] = []
+    for path in sorted(out.rglob("*.json")) if templates else []:
+        if path.name in SCORER_FILES or path.is_symlink():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue  # output_problems reports files that do not open
+        found += json_structure(path.name, data, templates, only_json=json_outputs == [path.name])
+    return found
+
+
+# --- 5_1: spec audit. Checks of the saved files against what the task text states unambiguously: the exact CSV
+# header, JSON keys built from a stated template (var_{level}_{method}), numbers saved as text, a summary value left at
+# 0/null where a saved CSV has the same quantity, and a negative value where the task clamps at zero. Real misses of
+# 05: a header with bid_call for call_bid, gordy GA = 0 in summary.json, VaR -0.01 where the task says "clamp to
+# zero", var_990 keys for 0.99 and missing garch_evt keys. Each finding holds final_answer once (holds_finish).
+FILE_MENTION = re.compile(r"(?<![\w.\-])(?:/?[\w.\-]+/)*([A-Za-z0-9_\-][A-Za-z0-9_.\-]*\.(?:csv|json|parquet|pqt|"
+                          r"txt|md|png|html|npy|npz|pkl|xlsx|toml))\b")
+COLUMN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.%\-]*$")
+SPEC_PER_FILE = 3
+COLUMN_LIST = re.compile(r"(?i)\bcolumns?\b[^\n`.:]{0,40}:[ \t]*\n?[ \t]*((?:`[^`\n]+`(?:[ \t]*,[ \t]*\n?[ \t]*"
+                         r"(?:(?:\.\.\.|…)[ \t]*,[ \t]*\n?[ \t]*)?|[ \t]*,?[ \t]+and[ \t]+\n?[ \t]*))+`[^`\n]+`)")
+INLINE_COLUMNS = re.compile(r"\bColumns?\s*:\s*((?:`[A-Za-z_][\w.%\-]*`(?:\s*\([^()\n]*\))?\s*,\s*)+"
+                            r"`[A-Za-z_][\w.%\-]*`)")
+FIRST_COLUMN = re.compile(r"\bfirst\s+column(?:\s+header)?\s+(?:is|named|called|should\s+be|must\s+be)\s+"
+                          r"`([A-Za-z_][\w.%\-]*)`", re.I)
+
+
+def _attribution(instruction: str, outputs: list[str]) -> tuple[list[int], list[str | None]]:
+    """For each line start, the output file whose description the line belongs to: the last file named in a heading
+    or a line (None when that file is not an output: an input's columns are never taken for an output's), until a
+    heading at the same or a higher level that names no file."""
+    starts, owners = [], []
+    current, depth_set, offset = None, None, 0
+    for line in instruction.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        heading = OUTPUT_HEADING.match(stripped)
+        names = [m.group(1) for m in FILE_MENTION.finditer(stripped)]
+        if heading:
+            depth = len(heading.group(1))
+            if names:
+                current, depth_set = (names[-1] if names[-1] in outputs else None), depth
+            elif depth_set is None or depth <= depth_set:
+                current, depth_set = None, None
+        elif names:
+            current = names[-1] if names[-1] in outputs else None
+        starts.append(offset)
+        owners.append(current)
+        offset += len(line)
+    return starts, owners
+
+
+def _owner(at: int, starts: list[int], owners: list[str | None]) -> str | None:
+    import bisect
+
+    i = bisect.bisect_right(starts, at) - 1
+    return owners[i] if i >= 0 else None
+
+
+def _lead_in(instruction: str, at: int) -> str:
+    """The paragraph that introduces the text at `at`: its own paragraph up to `at`, or the paragraph before when
+    `at` starts a paragraph (a header in its own block after "Header and column order must be exact:")."""
+    paragraphs = re.split(r"\n[ \t]*\n", instruction[:at])
+    own = paragraphs[-1]
+    if not own.strip() and len(paragraphs) > 1:
+        own = paragraphs[-2]
+    return own[-400:]
+
+
+def _columns(text: str) -> list[str] | None:
+    cols = [c.strip() for c in text.replace("\n", " ").split(",")]
+    return cols if len(cols) >= 2 and all(COLUMN_NAME.match(c) for c in cols) else None
+
+
+def csv_header_specs(instruction: str, inputs: frozenset[str] = frozenset()) -> dict[str, tuple[list[str], str]]:
+    """The header the task gives for each named output CSV, with how strictly: "order" (header and order must be
+    exact), "exact" (exactly these columns) or "subset" (columns listed: only missing ones are reported). Forms:
+    a code span `a,b,c` alone on its line or after "Columns:", a ```text block of names, a bullet list of `name`
+    lines, "Columns (in this order): `a`, `b`", and a table whose first column is headed "Column". Only where the
+    introducing paragraph speaks of columns or a header."""
+    outputs = [n for n in named_outputs(instruction, inputs) if n.endswith(".csv")]
+    if not outputs:
+        return {}
+    starts, owners = _attribution(instruction, outputs)
+    found: list[tuple[int, list[str], str]] = []  # (offset, columns, context)
+    fences = re.compile(r"```.*?```", re.S)  # blanked (same length) so inline spans pair up after a ```json block
+    inline = fences.sub(lambda f: " " * len(f.group(0)), instruction)
+    for m in re.finditer(r"`([^`]*)`", inline):  # every span, so a short one (`Z`) does not shift the pairing
+        content = m.group(1)
+        if "," not in content or len(content) > 3000 or content.count("\n") > 3 or "\n\n" in content:
+            continue
+        cols = _columns(content)
+        if cols is None:
+            continue
+        line_start = instruction.rfind("\n", 0, m.start()) + 1
+        before = instruction[line_start:m.start()].strip()
+        line_end = instruction.find("\n", m.end())
+        after = instruction[m.end():line_end if line_end >= 0 else len(instruction)].strip()
+        if (before and not before.endswith(":")) or after not in ("", "."):
+            continue
+        found.append((m.start(), cols, _lead_in(instruction, m.start()) + " " + before))
+    for m in re.finditer(r"```([^\n`]*)\n(.*?)```", instruction, re.S):  # each fenced block whole
+        lines = [ln.strip() for ln in m.group(2).splitlines() if ln.strip()]
+        if m.group(1).strip().lower() not in ("", "text", "csv", "txt") or not lines \
+                or any(not ln.endswith(",") for ln in lines[:-1]):
+            continue  # a header with data rows, or not a header
+        cols = _columns("".join(lines))
+        if cols is not None:
+            found.append((m.start(), cols, _lead_in(instruction, m.start())))
+    for m in re.finditer(r"(?m)(?:^[ \t]*[-*][ \t]+`([A-Za-z_][\w.%\-]*)`[ \t]*\r?\n?){2,}", instruction):
+        cols = re.findall(r"`([^`]+)`", m.group(0))
+        found.append((m.start(), cols, _lead_in(instruction, m.start())))
+    for m in re.finditer(r"(?im)^([^\n`]*\bcolumns?\b[^\n`]*:)[ \t]*((?:`[^`\n]+`[ \t]*,[ \t]*)+`[^`\n]+`)"
+                         r"[ \t]*\.?[ \t]*$",
+                         instruction):
+        cols = re.findall(r"`([^`]+)`", m.group(2))
+        if all(COLUMN_NAME.match(c) for c in cols):
+            found.append((m.start(2), cols, m.group(1)))
+    for m in re.finditer(r"(?m)(?:^[ \t]*\|.*\|[ \t]*\r?\n?){3,}", instruction):
+        rows = [r.strip().strip("|").split("|") for r in m.group(0).strip().splitlines()]
+        if not rows or "column" not in rows[0][0].lower():
+            continue
+        cols = [re.fullmatch(r"\s*`([^`]+)`\s*", r[0]) for r in rows[2:]]
+        if len(cols) >= 2 and all(cols):
+            found.append((m.start(), [c.group(1) for c in cols], "column table"))
+    specs: dict[str, tuple[list[str], str]] = {}
+    for at, cols, context in sorted(found, key=lambda f: f[0]):
+        context = context.lower()
+        name = _owner(at, starts, owners)
+        if name is None or name in specs or not re.search(r"column|header", context):
+            continue
+        strict = "order" if "order" in context else "exact" if "exact" in context else "subset"
+        specs[name] = (cols, strict)
+    # 5_12: "Columns: `year`, `total_issuers`, ..., `CCC_defaults`. One row per cohort year." with one code span per
+    # name, wrapped over lines and followed by text (t1-credit-migration-matrix, b3r_v5_9_r1: saved AAA for
+    # AAA_defaults; no form above matched): the listed names are required columns, where no other form gives them
+    for m in COLUMN_LIST.finditer(instruction):
+        cols = re.findall(r"`([^`]+)`", m.group(1))
+        if len(cols) < 2 or not all(COLUMN_NAME.match(c) for c in cols):
+            continue
+        name = _owner(m.start(), starts, owners)
+        if name is not None and name not in specs:
+            specs[name] = (cols, "subset")
+    # 5_12: "Columns: `date`, `model` (a, b or c), `n_assets`, ..." with a short description after a name
+    # (t1-residual-momentum, v4_12_train_r2: saved 15 extra control columns; no form above matched)
+    for m in INLINE_COLUMNS.finditer(instruction):
+        cols = re.findall(r"`([^`]+)`", re.sub(r"\([^()]*\)", "", m.group(1)))  # names, not their descriptions
+        name = _owner(m.start(), starts, owners)
+        if len(cols) >= 2 and name is not None and name not in specs:
+            specs[name] = (cols, "subset")
+    # 5_9: "First column header is `rating`" (credit migration matrices, 5_8: saved without index_label, header
+    # ",AAA,..."): a required column, only where no other form gives the file's header
+    for m in FIRST_COLUMN.finditer(instruction):
+        name = _owner(m.start(), starts, owners)
+        if name is not None and name not in specs:
+            specs[name] = ([m.group(1)], "subset")
+    return specs
+
+
+def _header_problem(name: str, saved: list[str], cols: list[str], strict: str) -> str | None:
+    def show(items) -> str:
+        return ", ".join(repr(i) for i in items[:6]) + (f" (+{len(items) - 6} more)" if len(items) > 6 else "")
+
+    missing = [c for c in cols if c not in saved]
+    extra = [c for c in saved if c not in cols]
+    if missing and (strict == "subset" or not extra):
+        return f"{name}: header lacks the task's column(s) {show(missing)}"
+    if strict == "subset" or saved == cols:
+        return None
+    if missing or extra:
+        return (f"{name}: header differs from the task's: column(s) {show(missing) or 'none'} missing"
+                + (f", {show(extra)} not in the task's header" if extra else "")
+                + (" (an index column?)" if "" in extra or "Unnamed: 0" in extra else ""))
+    if strict == "order":
+        i = next(i for i, (a, b) in enumerate(zip(saved, cols)) if a != b)
+        return (f"{name}: header differs from the task's: column {i + 1} is {saved[i]!r}, the task's is {cols[i]!r} "
+                f"(the task fixes the header and its order: {','.join(cols)})")
+    if len(saved) != len(set(saved)):
+        return f"{name}: header differs from the task's: a column is repeated"
+    return None
+
+
+def header_problems(out: pathlib.Path, instruction: str, inputs: frozenset[str] = frozenset()) -> list[str]:
+    import csv as csvmod
+
+    found = []
+    for name, (cols, strict) in csv_header_specs(instruction, inputs).items():
+        path = out / name
+        if not path.is_file():
+            continue
+        try:
+            with path.open(encoding="utf-8-sig", newline="") as handle:
+                saved = next(csvmod.reader(handle), [])
+        except Exception:
+            continue  # output_problems reports files that do not open
+        problem = _header_problem(name, saved, cols, strict)
+        if problem:
+            found.append(problem)
+    return found
+
+
+EMPTY_OK = re.compile(r"header[- ]only|only (?:the |a )?header|(?:file|csv|table|it) (?:may|can|will) be empty|"
+                      r"no data rows|zero rows|(?:may|can) have no rows|0 rows", re.I)
+
+
+def empty_allowed(instruction: str, named: list[str]) -> set[str]:
+    """The named files whose description in the task allows a header with no rows ("If there are no excluded days,
+    write the file with header only")."""
+    starts, owners = _attribution(instruction, named)
+    lines = instruction.splitlines()
+    return {owner for owner, line in zip(owners, lines) if owner and EMPTY_OK.search(line)}
+
+
+# Key templates: names such as var_{level}_{method} in the task text (not LaTeX: \alpha_{n_k} is skipped).
+KEY_TEMPLATE = re.compile(r"(?<![\\\w{}$])([a-z][a-z0-9]*(?:_(?:[a-z0-9]+|\{[a-z][a-z0-9]*\}))+)(?![\w{])")
+LEVEL_NAMES = re.compile(r"level|conf|alpha|quantile|^q$|^p$|^cl$")
+DROP_ZERO = re.compile(r"drop(?:s|ping)?\s+(?:the\s+)?(?:leading\s+)?[\"'`“]?0\.", re.I)
+INTEGER_PERCENT = re.compile(r"integer\s+percent", re.I)
+
+
+def _enumeration(instruction: str, name: str, others: list[str]) -> list[str] | None:
+    """The values a placeholder takes when the task lists them: "each method (historical, normal, evt, garch_evt)".
+    The text between the name and the list may not name another placeholder of the same template."""
+    for m in re.finditer(r"(?<!\{)\b%s(?:s|es)?\b(?=((?:[^.()\n]|\n(?![ \t]*\n)){0,40})\(([^()]{1,300})\))"
+                         % re.escape(name), instruction):  # within one paragraph (a list may wrap)
+        if any(re.search(r"\b%s" % re.escape(o), m.group(1)) for o in others):
+            continue
+        items = [i.strip().strip("`'\"") for i in m.group(2).split(",")]
+        if len(items) >= 2 and all(re.fullmatch(r"[a-z0-9_]+", i) for i in items):
+            return items
+    return None
+
+
+def key_templates(instruction: str) -> list[tuple[str, re.Pattern, list[str], dict[str, list[str]]]]:
+    """(template, regex over a saved key, placeholder names, the listed values per placeholder)."""
+    templates, seen = [], set()
+    for m in KEY_TEMPLATE.finditer(instruction):
+        template = m.group(1)
+        if "{" not in template or template in seen:
+            continue
+        seen.add(template)
+        parts = re.split(r"(\{[a-z][a-z0-9]*\})", template)
+        names = [p[1:-1] for p in parts if p.startswith("{")]
+        if len(set(names)) != len(names):
+            continue
+        values = {n: v for n in names if (v := _enumeration(instruction, n, [o for o in names if o != n]))}
+        pattern = ""
+        for part in parts:
+            if part.startswith("{"):
+                n = part[1:-1]
+                alts = sorted(values.get(n, []), key=len, reverse=True)
+                pattern += f"(?P<{n}>{'|'.join(map(re.escape, alts))})" if alts else f"(?P<{n}>[A-Za-z0-9.]+)"
+            else:
+                pattern += re.escape(part)
+        templates.append((template, re.compile(pattern + "$"), names, values))
+    return templates
+
+
+def _dicts(value, where: str = ""):
+    if isinstance(value, dict):
+        yield where, value
+        for key, inner in value.items():
+            yield from _dicts(inner, f"{where}.{key}" if where else str(key))
+    elif isinstance(value, list):
+        for i, inner in enumerate(value[:50]):
+            yield from _dicts(inner, f"{where}[{i}]")
+
+
+def template_problems(name: str, data, instruction: str, templates) -> list[str]:
+    """Saved keys against the task's key templates: every combination of the listed values (and of the values the
+    saved keys use for an unlisted placeholder) must be present; a level written against the task's stated form
+    ("drop the 0.": 99 not 990) is named."""
+    import itertools
+
+    found = []
+    drop_zero, percent = DROP_ZERO.search(instruction), INTEGER_PERCENT.search(instruction)
+    for where, obj in _dicts(data):
+        label = f"{name}{'.' + where if where else ''}"
+        for template, pattern, names, values in templates:
+            hits = [(key, m) for key in obj if (m := pattern.match(str(key)))]
+            if not hits:
+                continue
+            for n in names:
+                if values.get(n) or not LEVEL_NAMES.search(n):
+                    continue
+                for key, m in hits:
+                    token = m.group(n)
+                    if drop_zero and (not token.isdigit() or token.startswith("0") or token.endswith("0")):
+                        found.append(f"{label}: key {key!r} writes the {n} as {token!r}; the task drops the '0.' "
+                                     f"(0.99 -> 99, 0.995 -> 995), so it is never {token!r} (99 not 990)")
+                        break
+                    if percent and not drop_zero and (not token.isdigit() or token.startswith("0")):
+                        found.append(f"{label}: key {key!r} writes the {n} as {token!r}; the task asks for an "
+                                     "integer percent (99, not 0.99 or 0_99)")
+                        break
+            if not values:
+                continue
+            axes = [values.get(n) or sorted({m.group(n) for _, m in hits}) for n in names]
+            have = {tuple(m.group(n) for n in names) for _, m in hits}
+            want = []
+            for combo in itertools.product(*axes):
+                if combo not in have:
+                    key = template
+                    for n, v in zip(names, combo):
+                        key = key.replace("{" + n + "}", v)
+                    want.append(key)
+            if want:
+                listed = "; ".join(f"{n} is one of {', '.join(values[n])}" for n in names if n in values)
+                found.append(f"{label}: keys of the form {template} missing: {_keys(want)} ({listed}, as the task "
+                             "lists)")
+    return found
+
+
+# Clamp rules: "clamp to zero", "floored at 0", "non-negative", "report as a positive number", x = max(..., 0).
+CLAMP = re.compile(r"clamp(?:ed|s)?\s+(?:it\s+)?(?:to|at)\s+(?:zero|0)\b|floor(?:ed|s)?\s+at\s+(?:zero|0)\b|"
+                   r"\bnon-?negative\b|report(?:ed)?\s+(?:it\s+)?as\s+a\s+positive\s+number", re.I)
+CLAMP_MAX = re.compile(r"(?<![\w\\])`?([a-z][a-z0-9_]*)`?\s*=\s*max\((?:[^()]|\([^()]*\))*,\s*0(?:\.0*)?\s*\)")
+
+
+def clamp_terms(instruction: str) -> list[tuple[str, str]]:
+    """(term, kind) for the quantities the task clamps at zero: kind "name" (a key or column with exactly that
+    name) or "token" (an acronym such as VaR, matched to keys whose _-separated parts include var). The term is the
+    code span or acronym that starts the bullet or paragraph stating the clamp, or the name before "= max(..., 0)"."""
+    terms: list[tuple[str, str]] = []
+    items = re.split(r"\n[ \t]*\n|\n(?=[ \t]*[-*][ \t]|[ \t]*\d+\.[ \t])", instruction)
+    for item in items:
+        if CLAMP.search(item):
+            lead = re.match(r"\s*(?:[-*]|\d+\.)?\s*(?:\*\*)?(?:`([a-z][a-z0-9_]*)`|([A-Z][A-Za-z]*[A-Z][A-Za-z]*)\b)",
+                            item)
+            if lead and lead.group(1):
+                terms.append((lead.group(1), "name"))
+            elif lead and lead.group(2):
+                terms.append((lead.group(2).lower(), "token"))
+        terms += [(m.group(1), "name") for m in CLAMP_MAX.finditer(item)]
+    return list(dict.fromkeys(terms))
+
+
+def _leaves(value, where: str = "", parent: str = ""):
+    """(path, name, value) for every single value; the name of {"value": x} is its parent's key."""
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            path = f"{where}.{key}" if where else str(key)
+            if isinstance(inner, (dict, list)):
+                yield from _leaves(inner, path, str(key))
+            else:
+                yield path, (parent if key == "value" and parent else str(key)), inner
+    elif isinstance(value, list):
+        for i, inner in enumerate(value[:200]):
+            if isinstance(inner, (dict, list)):
+                yield from _leaves(inner, f"{where}[{i}]", parent)
+
+
+def _matches(term: str, kind: str, name: str) -> bool:
+    return name == term if kind == "name" else term in name.lower().split("_")
+
+
+def _is_number(v) -> bool:
+    import math
+
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def clamp_problems(jsons: dict, frames: dict, instruction: str) -> list[str]:
+    found = []
+    for term, kind in clamp_terms(instruction):
+        shown = term if kind == "name" else term.upper()
+        for fname, data in jsons.items():
+            for path, name, value in _leaves(data):
+                if _matches(term, kind, name) and _is_number(value) and value < 0:
+                    found.append(f"{fname}: {path} is {value:.6g}, negative, but the task clamps {shown} at zero "
+                                 "(non-negative)")
+        for fname, frame in frames.items():
+            for col in frame.columns:
+                if _matches(term, kind, str(col)):
+                    import pandas as pd
+
+                    values = pd.to_numeric(frame[col], errors="coerce")
+                    neg = int((values < 0).sum())
+                    if neg:
+                        found.append(f"{fname}: column {col} has {neg} negative value(s) (min {values.min():.6g}), "
+                                     f"but the task clamps {shown} at zero (non-negative)")
+    return found
+
+
+LEVEL_COLUMN = re.compile(r"conf|level|alpha|quantile", re.I)
+
+
+def placeholder_problems(jsons: dict, frames: dict) -> list[str]:
+    """A JSON value exactly 0 or null whose quantity a saved CSV holds with a non-zero value: the column of that name
+    when it has one value, or column `x` in the row whose confidence level matches the key's suffix (x_99 -> the
+    row with 0.99)."""
+    import pandas as pd
+
+    found = []
+    for fname, data in jsons.items():
+        for path, name, value in _leaves(data):
+            if not (value is None or (_is_number(value) and value == 0)):
+                continue
+            for cname, frame in frames.items():
+                other = None
+                if name in frame.columns:
+                    vals = pd.to_numeric(frame[name], errors="coerce").dropna().unique()
+                    if len(vals) == 1:
+                        other = (float(vals[0]), name)
+                elif (m := re.fullmatch(r"(.+)_(\d{2,4})", name)) and m.group(1) in frame.columns:
+                    level_cols = [c for c in frame.columns if LEVEL_COLUMN.search(str(c))]
+                    targets = {float("0." + m.group(2)), float(m.group(2))}
+                    for lc in level_cols[:1]:
+                        levels = pd.to_numeric(frame[lc], errors="coerce")
+                        rows = frame[levels.apply(lambda v: any(abs(v - t) < 1e-9 for t in targets))]
+                        vals = pd.to_numeric(rows[m.group(1)], errors="coerce").dropna()
+                        if len(rows) == 1 and len(vals) == 1:
+                            other = (float(vals.iloc[0]), f"{m.group(1)} at {lc} {rows[lc].iloc[0]}")
+                if other and other[0] != 0:
+                    found.append(f"{fname}: {path} is {'null' if value is None else value} but {cname} has "
+                                 f"{other[0]:.6g} for {other[1]} (check: summary value differs from {cname})")
+                    break
+    return found
+
+
+# --- 5_2: more spec-audit checks, each only where the task states the rule. Real misses: a crypto run filtered the
+# input to [analysis_start, analysis_end] with analysis_end "2023-12-31" read as 2023-12-31 00:00 and lost the 08:00 and
+# 16:00 settlements of that day; credit-migration runs saved p_value NaN for one rating (the others had values).
+DATE_ONLY = r"\d{4}-\d{2}-\d{2}"
+EXCLUSIVE_END = re.compile(r"exclusive|strictly before|\bbefore\b|<\s*`?end|half-open|\[[^\]\n]{0,60}\)", re.I)
+TIME_COLUMN = re.compile(r"time|date|timestamp|datetime|^ts$", re.I)
+_TASK_DIR: pathlib.Path | None = None  # the task folder solve.py last listed inputs of (input_files records it)
+_INPUT_TIMES: dict = {}  # (path, size, mtime) -> list of input timestamps (cached: the audit runs after each step)
+
+
+def _paragraph(text: str, at: int) -> str:
+    start = max(text.rfind("\n\n", 0, at), 0)
+    end = text.find("\n\n", at)
+    return text[start:end if end >= 0 else len(text)]
+
+
+def end_bounds(instruction: str, task_dir: pathlib.Path | None) -> list[str]:
+    """The date-only end bounds (YYYY-MM-DD) of an analysis or date range the task states: a key whose name has
+    "end" with a date-only value, in a parameters JSON the task names that key of, or written in the text
+    (`analysis_end`: 2023-12-31, "from 2022-01-01 through 2023-12-31"). Not where the text calls the end exclusive."""
+    import json
+
+    found: list[str] = []
+    for m in re.finditer(r"`?\b([a-z][a-z0-9_]*end[a-z0-9_]*)\b`?\s*(?:[:=]|is)\s*[`\"']?(%s)[`\"']?(?![T\d:])"
+                         % DATE_ONLY, instruction):
+        if not EXCLUSIVE_END.search(_paragraph(instruction, m.start())):
+            found.append(m.group(2))
+    for m in re.finditer(r"\bfrom\s+`?(%s)`?\s+(?:to|through|until|thru)\s+`?(%s)`?(?![T\d:])" % (DATE_ONLY, DATE_ONLY),
+                         instruction, re.I):
+        if not EXCLUSIVE_END.search(_paragraph(instruction, m.start())):
+            found.append(m.group(2))
+
+    def walk(value):
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                if isinstance(inner, (dict, list)):
+                    yield from walk(inner)
+                elif isinstance(inner, str) and "end" in str(key).lower() and re.fullmatch(DATE_ONLY, inner.strip()):
+                    yield str(key), inner.strip()
+        elif isinstance(value, list):
+            for inner in value[:200]:
+                yield from walk(inner)
+
+    for path in input_files(task_dir, record=False) if task_dir else []:
+        if path.suffix != ".json" or path.stat().st_size > 1_000_000:
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        for key, value in walk(data):
+            named = list(re.finditer(r"(?<![\w])%s(?![\w])" % re.escape(key), instruction))
+            if named and not any(EXCLUSIVE_END.search(_paragraph(instruction, n.start())) for n in named):
+                found.append(value)
+    return list(dict.fromkeys(found))
+
+
+def _as_times(series):
+    """A column as UTC timestamps (naive), or None: date-time text, or Unix epoch numbers (s, ms, us or ns)."""
+    import pandas as pd
+
+    values = series.dropna()
+    if values.empty:
+        return None
+    numeric = pd.to_numeric(values, errors="coerce")
+    if numeric.notna().all():
+        median = float(numeric.abs().median())
+        unit = "ns" if median > 1e17 else "us" if median > 1e14 else "ms" if median > 1e11 else \
+            "s" if median > 1e8 else None
+        if unit is None:
+            return None
+        times = pd.to_datetime(numeric, unit=unit, utc=True, errors="coerce")
+    else:
+        if not values.astype(str).str.match(r"\s*\d{4}-\d{2}-\d{2}").mean() >= 0.9:
+            return None
+        times = pd.to_datetime(values.astype(str), utc=True, errors="coerce", format="mixed")
+    times = times.dropna()
+    if len(times) < 0.9 * len(values):
+        return None
+    return times.dt.tz_localize(None)
+
+
+def input_times(task_dir: pathlib.Path) -> list:
+    """Every timestamp of the input tables (CSV/Parquet columns named like time or date), cached per file."""
+    import pandas as pd
+
+    found = []
+    for path in input_files(task_dir, record=False):
+        if path.suffix not in (".csv", ".parquet") or path.stat().st_size > 200_000_000:
+            continue
+        key = (str(path), path.stat().st_size, path.stat().st_mtime_ns)
+        if key not in _INPUT_TIMES:
+            times = []
+            try:
+                cols = [c for c in table_columns(path) if TIME_COLUMN.search(str(c))]
+                if cols:
+                    frame = pd.read_csv(path, usecols=cols) if path.suffix == ".csv" \
+                        else pd.read_parquet(path, columns=cols)
+                    for col in cols:
+                        parsed = _as_times(frame[col])
+                        if parsed is not None:
+                            times.append(parsed)
+            except Exception:
+                times = []
+            _INPUT_TIMES[key] = times
+        found += _INPUT_TIMES[key]
+    return found
+
+
+def date_bound_problems(frames: dict, instruction: str, task_dir: pathlib.Path | None) -> list[str]:
+    """A date-only end bound applied as midnight: a saved intraday timestamp column ends at or before <end> 00:00
+    (and within two days of it) while the inputs have rows later on <end>."""
+    import pandas as pd
+
+    if task_dir is None or not frames:
+        return []
+    bounds = end_bounds(instruction, task_dir)
+    if not bounds:
+        return []
+    found = []
+    inputs = None
+    for end_text in bounds:
+        end = pd.Timestamp(end_text)
+        for fname, frame in frames.items():
+            for col in frame.columns:
+                if not TIME_COLUMN.search(str(col)):
+                    continue
+                times = _as_times(frame[col])
+                if times is None or times.empty or (times == times.dt.normalize()).all():
+                    continue  # daily (or coarser) dates: a date-only bound is not in question
+                last = times.max()
+                if not (end - pd.Timedelta(days=2) <= last <= end):
+                    continue
+                if inputs is None:
+                    inputs = input_times(task_dir)
+                later = sum(int(((t > max(last, end)) & (t < end + pd.Timedelta(days=1))).sum()) for t in inputs)
+                if later:
+                    found.append(f"{fname}: column {col} ends at {last}, but the inputs have {later} row(s) on "
+                                 f"{end_text} after 00:00: rows on {end_text} after 00:00 were dropped; a date-only "
+                                 f"end bound includes the whole day ({end_text} 23:59:59.999...)")
+                    break
+    return found
+
+
+P_VALUE_NAME = re.compile(r"(?:^|[_\-\s])p[_\-\s]?val(?:ue)?s?(?:$|[_\-\s])|^pval|^p[_\-]?value|_p$", re.I)
+DOF_HINT = "; a test with 0 degrees of freedom has p_value 1.0, never NaN"  # 5_9 (credit migration, 5_8)
+P_NAN_OK = re.compile(r"p[_\- ]?values?[^.\n]{0,80}\b(?:nan|null|none|missing|empty)\b|"
+                      r"\b(?:nan|null|none|missing|empty)\b[^.\n]{0,40}p[_\- ]?values?", re.I)
+
+
+def _sibling_objects(value, where: str = ""):
+    """(path prefix, {label: object}) for every object or list that holds two or more objects."""
+    if isinstance(value, dict):
+        items = list(value.items())
+    elif isinstance(value, list):
+        items = [(f"[{i}]", inner) for i, inner in enumerate(value[:200])]
+    else:
+        return
+    kids = {str(k): v for k, v in items if isinstance(v, dict)}
+    if len(kids) >= 2:
+        yield where, kids
+    for k, inner in items:
+        yield from _sibling_objects(inner, f"{where}{k}.")
+
+
+def p_value_problems(jsons: dict, frames: dict, instruction: str) -> list[str]:
+    """p-values (keys or columns named p_value, pvalue, p-value, *_p) outside [0, 1], NaN, or null/missing where
+    their siblings have one. NaN is not reported where the task speaks of NaN/null p-values."""
+    import math
+
+    import pandas as pd
+
+    nan_ok = bool(P_NAN_OK.search(instruction))
+    found = []
+    for fname, data in jsons.items():
+        for path, name, value in _leaves(data):
+            if not P_VALUE_NAME.search(name):
+                continue
+            if _is_number(value) and not 0 <= value <= 1:
+                found.append(f"{fname}: {path} is {value:.6g}, a p-value outside [0, 1]")
+            elif not nan_ok and isinstance(value, float) and math.isnan(value):
+                found.append(f"{fname}: {path} is NaN, a p-value (a test that ran gives a number in [0, 1])"
+                             + DOF_HINT)
+        if nan_ok:
+            continue
+        for where, kids in _sibling_objects(data):  # the objects held by one object or one list
+            for key in sorted({k for c in kids.values() for k in c if P_VALUE_NAME.search(str(k))}):
+                have = [k for k, c in kids.items() if _is_number(c.get(key))]
+                lack = [k for k, c in kids.items() if c.get(key) is None]
+                if have and lack and len(have) >= len(lack):
+                    state = "null" if key in kids[lack[0]] else "missing"
+                    found.append(f"{fname}: {where}{lack[0]}.{key} is {state}, a p-value its siblings have "
+                                 f"({have[0]}.{key} = {kids[have[0]][key]:.6g})" + DOF_HINT)
+    for fname, frame in frames.items():
+        for col in frame.columns:
+            if not P_VALUE_NAME.search(str(col)):
+                continue
+            values = pd.to_numeric(frame[col], errors="coerce")
+            bad = values[(values < 0) | (values > 1)]
+            if len(bad):
+                found.append(f"{fname}: column {col} has {len(bad)} value(s) outside [0, 1] (e.g. {bad.iloc[0]:.6g}), "
+                             "but it holds p-values")
+            nan = int(values.isna().sum())
+            if nan and not nan_ok and values.notna().any():
+                found.append(f"{fname}: column {col} is NaN/empty in {nan} of {len(values)} row(s) while the other "
+                             "rows have a p-value (a test that ran gives a number in [0, 1])" + DOF_HINT)
+    return found
+
+
+SUM_ONE = re.compile(r"\b(?:must|should|always|will|to)?\s*(?:sums?|add(?:s)?\s+up)\s+to\s+(?:1(?:\.0+)?|one|unity)\b",
+                     re.I)
+SUM_INTERMEDIATE = re.compile(r"\bthen\b|scal|renormali[sz]|normali[sz]|before|input|/app/data|\bover that\b", re.I)
+
+
+def _decimals(values) -> int:
+    """The most decimals among the values (as saved), at most 12."""
+    most = 0
+    for v in values:
+        text = repr(float(v))
+        if "e" in text or "E" in text:
+            return 12
+        most = max(most, len(text.split(".")[1].rstrip("0")) if "." in text else 0)
+    return min(most, 12)
+
+
+def _round_tolerance(values, extra=()) -> float:
+    """1e-6, or the error the values' own rounding allows (n values rounded to d decimals: n * 0.5e-d; whole numbers
+    are taken as exact, as counts are)."""
+    values = list(values)
+    d = _decimals(values)
+    tol = max(1e-6, len(values) * 0.5 * 10 ** -d if 0 < d < 12 else 0)
+    d_extra = _decimals(extra) if extra else 0
+    if 0 < d_extra < 12:
+        tol += 0.5 * 10 ** -d_extra
+    return tol
+
+
+def sum_terms(instruction: str) -> list[str]:
+    """The names the task states sum to 1: the backticked name, or the plural noun ("Hedge weights"), just before
+    "must sum to one" in a sentence that is not about an intermediate step or an input."""
+    terms = []
+    for sentence in re.split(r"(?<=[.!?])\s+|\n[ \t]*\n|\n(?=[ \t]*[-*][ \t])", instruction):
+        m = SUM_ONE.search(sentence)
+        if not m or SUM_INTERMEDIATE.search(sentence):
+            continue
+        before = sentence[:m.start()].strip()
+        code = re.search(r"`([A-Za-z_][\w.]*)`\s*(?:\([^()]*\))?\s*(?:values?|column|entries|weights)?\s*$", before)
+        noun = re.search(r"\b([a-z][a-z_]*s)\s*$", before, re.I)
+        if code:
+            terms.append(code.group(1))
+        elif noun and noun.group(1).lower() in ("weights", "shares", "allocations", "proportions", "fractions"):
+            terms.append(noun.group(1).lower())
+    return list(dict.fromkeys(terms))
+
+
+def _sum_matches(term: str, name: str) -> bool:
+    name = str(name).lower()
+    return name == term.lower() or (term.islower() and term.endswith("s")
+                                    and (name == term or name.endswith("_" + term)))
+
+
+def sum_problems(jsons: dict, frames: dict, instruction: str) -> list[str]:
+    """A JSON object or list of numbers, or a CSV column, named as the task states sums to 1, whose saved values do
+    not (within 1e-6, or the rounding the saved values show). A CSV column is summed per group of its one text
+    column with repeated values (a date or a portfolio), else whole."""
+    terms = sum_terms(instruction)
+    if not terms:
+        return []
+    import pandas as pd
+
+    found = []
+    for term in terms:
+        for fname, data in jsons.items():
+            for where, obj in _dicts(data):
+                for key, value in obj.items():
+                    if not _sum_matches(term, key):
+                        continue
+                    nums = list(value.values()) if isinstance(value, dict) else value if isinstance(value, list) \
+                        else None
+                    if not nums or not all(_is_number(v) for v in nums):
+                        continue
+                    total = float(sum(nums))
+                    if abs(total - 1) > _round_tolerance(nums):
+                        found.append(f"{fname}: {where + '.' if where else ''}{key} sums to {total:.8g}, but the task "
+                                     f"states they sum to 1")
+        for fname, frame in frames.items():
+            for col in frame.columns:
+                if not _sum_matches(term, col):
+                    continue
+                values = pd.to_numeric(frame[col], errors="coerce")
+                if values.isna().any() or values.empty:
+                    continue
+                groups = [c for c in frame.columns if c != col and not pd.api.types.is_numeric_dtype(frame[c])
+                          and frame[c].duplicated().any()]
+                if len(groups) > 1:  # several: a date (or time) column groups the rows, else it is not clear
+                    groups = [c for c in groups if TIME_COLUMN.search(str(c))]
+                    if len(groups) != 1:
+                        continue
+                parts = values.groupby(frame[groups[0]]) if groups else [(None, values)]
+                for label, part in parts:
+                    total = float(part.sum())
+                    if abs(total - 1) > _round_tolerance(part.tolist()):
+                        found.append(f"{fname}: column {col} sums to {total:.8g}"
+                                     + (f" for {groups[0]} {label}" if groups else "")
+                                     + ", but the task states they sum to 1")
+                        break
+    return found
+
+
+def total_problems(jsons: dict, frames: dict) -> list[str]:
+    """A JSON field total_<x> against the sum of the one saved CSV column named <x> (or else the one row labelled
+    <x>). Reported as a check only: a total can be defined otherwise (net of something, over a subset)."""
+    import pandas as pd
+
+    found = []
+    for fname, data in jsons.items():
+        for path, name, value in _leaves(data):
+            m = re.fullmatch(r"total_(.+)", name)
+            if not m or not _is_number(value):
+                continue
+            x = m.group(1)
+            cols = [(c, f) for c, f in frames.items() if x in f.columns]
+            rows = [] if cols else [(c, f) for c, f in frames.items() if len(f.columns) > 1
+                                    and f[f.columns[0]].astype(str).eq(x).sum() == 1]
+            if len(cols) + len(rows) != 1:
+                continue
+            if cols:
+                cname, frame = cols[0]
+                values = pd.to_numeric(frame[x], errors="coerce")
+                what = f"column {x}"
+            else:
+                cname, frame = rows[0]
+                row = frame[frame[frame.columns[0]].astype(str).eq(x)].iloc[0, 1:]
+                values = pd.to_numeric(row, errors="coerce")
+                what = f"row {x}"
+            if values.isna().any() or values.empty:
+                continue
+            total = float(values.sum())
+            if abs(total - value) > max(_round_tolerance(values.tolist(), [value]), 1e-9 * abs(total)):
+                found.append(f"{fname}: {path} is {value:.8g} but the sum of {what} in {cname} is {total:.8g} "
+                             "(check: a total against its table; fine if the task defines the total otherwise)")
+    return found
+
+
+# 5_6: booleans in a CSV written as Python's True/False where the task shows JSON-style true/false (b2_v5_5_r1,
+# t1-binance-btc-participation-tca: "`is_empty_bucket` is `true` iff ..."; pandas wrote False, the checker counted rows
+# equal to 'true' and found none, and pd.read_csv reads both spellings alike, so the model's own check could not see
+# it). Only a column named on a line that shows `true`/`false` in code or says true/false (or a lowercase cell of a
+# CSV example block), and only when that column's raw cells are all True/False. Holds final_answer once.
+LOWER_BOOL = re.compile(r"`(?:true|false)`|(?<![\w/])true\s*/\s*false(?![\w/])")
+UPPER_BOOL = re.compile(r"`(?:True|False)`|(?<![\w/])True\s*/\s*False(?![\w/])")
+IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+BOOL_MSG = "{file}: booleans are written True/False; the task shows true/false (column {cols})"
+
+
+def lowercase_bool_columns(instruction: str) -> set[str]:
+    """Column names the task shows with lowercase true/false: the names on a line with `true`/`false` (in code) or
+    "true/false" (and no True/False of its own), and the columns of a CSV example block whose cells are true/false."""
+    names: set[str] = set()
+    for line in instruction.splitlines():
+        if LOWER_BOOL.search(line) and not UPPER_BOOL.search(line):
+            names.update(IDENTIFIER.findall(line))
+    for m in re.finditer(r"```[^\n`]*\n(.*?)```", instruction, re.S):
+        rows = [ln.strip() for ln in m.group(1).splitlines() if ln.strip()]
+        if len(rows) < 2 or "," not in rows[0]:
+            continue
+        header = [c.strip() for c in rows[0].split(",")]
+        if not all(COLUMN_NAME.match(c) for c in header):
+            continue
+        for row in rows[1:]:
+            cells = [c.strip() for c in row.split(",")]
+            names.update(h for h, v in zip(header, cells) if v in ("true", "false"))
+    names -= {"true", "false", "True", "False"}
+    return names
+
+
+def bool_text_problems(out: pathlib.Path, frames: dict, instruction: str) -> list[str]:
+    """A saved CSV column the task shows as true/false whose raw text is Python's True/False (read without pandas)."""
+    import csv as csvmod
+
+    wanted = lowercase_bool_columns(instruction)
+    if not wanted:
+        return []
+    found = []
+    for fname in frames:
+        cols = [c for c in frames[fname].columns if str(c) in wanted]
+        if not cols:
+            continue
+        with (out / fname).open(encoding="utf-8-sig", newline="") as handle:
+            rows = list(csvmod.reader(handle))
+        if len(rows) < 2:
+            continue
+        header = rows[0]
+        bad = []
+        for col in cols:
+            if str(col) not in header:
+                continue
+            i = header.index(str(col))
+            cells = {r[i].strip() for r in rows[1:] if i < len(r) and r[i].strip() != ""}
+            if cells and cells <= {"True", "False"}:
+                bad.append(str(col))
+        if bad:
+            found.append(BOOL_MSG.format(file=fname, cols=", ".join(bad[:5])))
+    return found
+
+
+# 5_9: VaR/ES sanity (t1-dcc-garch-portfolio-var, b3_v5_8_r1: var_1pct_fhs = np.percentile(-sims, 1), the gain tail,
+# saved about -0.03 with es_1pct_fhs about -0.0003, where the task states VaR as a positive loss; the head() output
+# showed it and went unnoticed). Only where the task speaks of VaR or expected shortfall, and only for keys/columns
+# named as VaR or ES (var_99, VaR, es_97_5, cvar, expected_shortfall), never a backtest count, a p-value, a return
+# quantile, a contribution or a variance-like name. (a) a VaR/ES <= 0 where the task states VaR/losses as positive
+# numbers (median over a column's rows; 0 is fine where the task clamps); (b) |ES| < |VaR| for the same name with
+# var -> es (same level and method), same sign, in the same file (in most rows of a column). Holds final_answer once.
+RISK_TASK = re.compile(r"\bC?VaR\b|(?i:value[- ]at[- ]risk|expected[- ]shortfall)")
+VAR_PART = re.compile(r"(?<![a-z])(?:var|value_at_risk)(?![a-z])")
+ES_PART = re.compile(r"(?<![a-z])(?:es|cvar|expected_shortfall|etl)(?![a-z])")
+ES_NAMES = ("es", "cvar", "expected_shortfall", "etl")
+NOT_RISK_PART = re.compile(
+    r"(?<![a-z])(?:breach\w*|hits?|exceed\w*|violat\w*|count\w*|n|num\w*|kupiec|christoffersen|tests?|stat\w*|lr|p|"
+    r"pval\w*|ratio\w*|backtest\w*|flags?|indicator\w*|rates?|dates?|times?|horizon\w*|conf\w*|levels?|alpha|"
+    r"window\w*|days?|lookback|sims?|seeds?|methods?|models?|contrib\w*|marginal|component\w*|incremental|delta|"
+    r"diffs?|difference\w*|change\w*|errors?|err|rel|relative|rets?|returns?|pnl|quantiles?|forward|total|implied|"
+    r"local|reali[sz]ed|cond|conditional|weights?|share|frac\w*|ok|pass\w*|check\w*|z|zscore|t|nu|dof|df|scal\w*|"
+    r"multiplier|cap\w*|limit\w*|budget\w*|target\w*|max\w*|min\w*|std|vol\w*|sigma|mean|avg|average|"
+    r"variance|cov\w*)(?![a-z])")
+LOSS_WORDS = re.compile(r"\bC?VaR\b|\bES\b|(?i:value[- ]at[- ]risk|expected[- ]shortfall|\bloss(?:es)?\b)")
+POSITIVE_LOSS = re.compile(r"positive\s+(?:[\w$]+\s+){0,2}(?:loss(?:es)?|numbers?|magnitudes?|values?)\b|"
+                           r"positive\s*=\s*loss|loss\s+convention|expressed\s+as\s+(?:a\s+)?loss(?:es)?\b", re.I)
+VAR_MSG = ("{file}: {key} = {value} — VaR is a loss quantile (VaR = -quantile(returns, 1-a) = quantile(losses, a)) "
+           "and ES >= VaR; check the tail you took")
+VAR_PER_FILE = 2
+
+
+# 5_10 (t1-fft-compound-poisson, b4_v5_10_r1: es, _ = discrete_var_es(...) took VaR as ES; flagged ES < VaR, it then
+# set es = max(es, var), so every ES equalled its VaR): ES equal to its VaR twin in at least 2 pairs (and most pairs)
+# of a file, or in most rows of a column, is flagged too (within SAME_REL: its VaR was interpolated, ES = lattice VaR).
+VAR_EQ_MSG = ("{file}: {key} = {value} is (almost) equal to {var_key} — ES (the mean loss beyond VaR) is above VaR for a continuous "
+              "loss; an ES set to max(ES, VaR) or a swapped unpacking (helpers return (VaR, ES) in that order) gives this")
+
+
+SAME_REL = 1e-4  # an ES within 0.01% of its VaR (a real ES is several percent above it)
+
+
+def _same(x, y) -> bool:
+    return x != 0 and abs(x - y) <= SAME_REL * abs(x)
+
+
+def positive_losses(instruction: str) -> bool:
+    """Whether the task states VaR/ES or losses as positive numbers, in one sentence ("VaR at the 1% level (expressed
+    as a positive decimal loss)", "All VaR and ES numbers should be positive loss magnitudes")."""
+    for sentence in re.split(r"(?<=[.;!?])\s+|\n[ \t]*\n|\n(?=[ \t]*[-*][ \t]|[ \t]*\d+\.[ \t])", instruction):
+        if LOSS_WORDS.search(sentence) and POSITIVE_LOSS.search(sentence):
+            return True
+    return False
+
+
+def _risk_kind(name: str) -> str | None:
+    """'var' or 'es' for a key path or column named as VaR or ES, else None."""
+    low = name.lower()
+    if NOT_RISK_PART.search(low):
+        return None
+    if ES_PART.search(low):
+        return "es"
+    return "var" if VAR_PART.search(low) else None
+
+
+def _es_twins(name: str) -> list[str]:
+    """The ES names for a VaR name at the same level and method (var_99_hist -> es_99_hist, cvar_99_hist, ...)."""
+    low = name.lower()
+    twins = [VAR_PART.sub(es, low) for es in ES_NAMES]
+    return [t for t in twins if t != low]
+
+
+def var_es_problems(jsons: dict, frames: dict, instruction: str) -> list[str]:
+    import pandas as pd
+
+    if not RISK_TASK.search(instruction):
+        return []
+    positive = positive_losses(instruction)
+    zero_ok = bool(CLAMP.search(instruction))
+    clamped = clamp_terms(instruction)  # a negative value there is already named by clamp_problems
+
+    def covered(name: str) -> bool:
+        return any(_matches(term, kind, name) for term, kind in clamped)
+
+    found = []
+    for fname, data in jsons.items():
+        mine: list[str] = []
+        equal: list[str] = []
+        pairs = 0
+        leaves = {path.lower(): (path, value, name) for path, name, value in _leaves(data) if _is_number(value)}
+        for low, (path, value, name) in leaves.items():
+            kind = _risk_kind(path)
+            if kind is None:
+                continue
+            if positive and (value < 0 or (value == 0 and not zero_ok)):
+                if covered(name):
+                    continue
+                mine.append(VAR_MSG.format(file=fname, key=path, value=f"{value:.6g}"))
+            elif kind == "var":
+                for twin in _es_twins(low):
+                    if twin not in leaves:
+                        continue
+                    es_path, es, _ = leaves[twin]
+                    pairs += 1
+                    if _same(value, es):
+                        equal.append(VAR_EQ_MSG.format(file=fname, key=es_path, value=f"{es:.6g}", var_key=path))
+                    if es * value > 0 and abs(es) < abs(value) * (1 - 1e-6) - 1e-12:
+                        mine.append(VAR_MSG.format(file=fname, key=es_path,
+                                                   value=f"{es:.6g} (|ES| < |{path}| = {abs(value):.6g})"))
+                    break
+        if len(equal) >= 2 and len(equal) * 2 > pairs:
+            mine.append(equal[0])
+        found += mine[:VAR_PER_FILE]
+    for fname, frame in frames.items():
+        mine = []
+        columns = {str(c).lower(): c for c in frame.columns}
+        numeric = {}
+        for low, col in columns.items():
+            if _risk_kind(str(col)) is not None:
+                values = pd.to_numeric(frame[col], errors="coerce")
+                if values.notna().any():
+                    numeric[low] = values
+        for low, values in numeric.items():
+            col, kind = columns[low], _risk_kind(str(columns[low]))
+            usable = values.dropna()
+            bad = int(((usable < 0) | ((usable == 0) & (not zero_ok))).sum())
+            if positive and bad * 2 > len(usable):
+                if covered(str(col)):
+                    continue
+                mine.append(VAR_MSG.format(file=fname, key=col, value=f"{usable.median():.6g} (median; <= 0 in {bad} "
+                                                                       f"of {len(usable)} rows)"))
+            elif kind == "var":
+                for twin in _es_twins(low):
+                    if twin not in numeric:
+                        continue
+                    es = numeric[twin]
+                    both = values.notna() & es.notna() & (values * es > 0)
+                    short = int((es[both].abs() < values[both].abs() * (1 - 1e-6) - 1e-12).sum())
+                    same = int(((es[both] - values[both]).abs() <= SAME_REL * values[both].abs()).sum())
+                    if same >= 2 and same * 2 > len(usable):
+                        mine.append(VAR_EQ_MSG.format(file=fname, key=columns[twin], value=f"{es[both].median():.6g} "
+                                                      f"(median; in {same} of {len(usable)} rows)", var_key=col))
+                    if short and short * 2 > len(usable):
+                        mine.append(VAR_MSG.format(file=fname, key=columns[twin],
+                                                   value=f"{es[both].median():.6g} (median; |ES| < |{col}| in {short} "
+                                                         f"of {len(usable)} rows)"))
+                    break
+        found += mine[:VAR_PER_FILE]
+    return found
+
+
+# 5_10: hedging P&L sanity (t1-delta-hedging-pnl-simulation, b3r_v5_9_r1: liquidation written cash -= shares * S, the
+# hedge P&L saved -40 to -125 against a premium of 8.7; the skill's "a P&L far larger than the premium is a bug" went
+# unheeded). Only where the task hedges an option and speaks of P&L, and only in a JSON file that saves both an option
+# price/premium and a P&L: a median |P&L| over the file's P&L values above PNL_RATIO times the premium holds
+# final_answer once (5_10 rerun: with the liquidation fixed, cash = -premium for the sold call left -16 against 8.7).
+HEDGE_TASK = re.compile(r"\bhedg\w*", re.I)
+OPTION_TASK = re.compile(r"\b(?:options?|calls?|puts?|premium)\b", re.I)
+PNL_TASK = re.compile(r"\bP&L\b|\bpnl\b|profit and loss", re.I)
+PREMIUM_NAME = re.compile(r"^(?:(?:option|call|put|bs|initial|t0)_)?(?:price|premium|value)(?:_t0|_0)?$|^premium\w*$", re.I)
+PNL_NAME = re.compile(r"(?<![a-z])(?:pnl|p_?and_?l|p_l)(?![a-z])", re.I)
+NOT_PNL_NAME = re.compile(r"(?<![a-z])(?:std|stdev|vol\w*|var|variance|sharpe|ratio|count|n|num\w*|pct|percent|"
+                          r"rel|relative|per\w*|unhedged|naked|gross)(?![a-z])", re.I)
+PNL_RATIO = 1.5
+PNL_MSG = ("{file}: {key} = {value} ({ratio:.1f}x the option premium {premium}, {pkey}; median of {n} P&L values) — "
+           "a delta hedge offsets most of the option's move, so its P&L is a fraction of the premium; check the cash "
+           "ledger signs (selling the option brings in its premium, cash starts at +premium; buying shares spends "
+           "cash; selling or liquidating returns S times shares; the short option pays its payoff at expiry)")
+
+
+def hedge_pnl_problems(jsons: dict, instruction: str) -> list[str]:
+    if not (HEDGE_TASK.search(instruction) and OPTION_TASK.search(instruction) and PNL_TASK.search(instruction)):
+        return []
+    found = []
+    for fname, data in jsons.items():
+        leaves = [(path, name, value) for path, name, value in _leaves(data) if _is_number(value)]
+        premiums = [(abs(value), path) for path, name, value in leaves if PREMIUM_NAME.match(name) and value != 0]
+        if not premiums:
+            continue
+        premium, pkey = max(premiums)
+        pnls = sorted((abs(value), path, value) for path, name, value in leaves
+                      if PNL_NAME.search(name) and not NOT_PNL_NAME.search(name))
+        if not pnls:
+            continue
+        typical = statistics.median(v[0] for v in pnls)
+        if typical > PNL_RATIO * premium:
+            _, path, value = pnls[-1]
+            found.append(PNL_MSG.format(file=fname, key=path, value=f"{value:.6g}", ratio=typical / premium,
+                                        premium=f"{premium:.6g}", pkey=pkey, n=len(pnls)))
+    return found
+
+
+# 5_10: swapped regression coefficients (t1-etf-cross-asset-lead-lag, b4_v5_10_r1 and learn_v5_2_r1:
+# beta, alpha = np.linalg.lstsq(column_stack([ones, x]), y)[0], saving the intercept as beta; the loaded skill's
+# "take intercept and slopes by name" went unheeded). In objects (or CSV rows) holding both alpha and beta, |alpha|
+# more than AB_RATIO times |beta| in at least 2 fits and most of them is flagged.
+AB_RATIO = 10.0
+AB_MSG = ("{file}: {where}alpha = {alpha} and beta = {beta} (|alpha| > {ratio:.0f}x |beta| in {bad} of {n} fits) — an "
+          "intercept is usually tiny next to the slope; check the coefficient order (np.linalg.lstsq on "
+          "column_stack([ones, x]) returns [intercept, slope]; helpers.regression.ols_named names them)")
+
+
+def alpha_beta_problems(jsons: dict, frames: dict) -> list[str]:
+    import pandas as pd
+
+    def swapped(a, b) -> bool:
+        return abs(a) > AB_RATIO * abs(b)
+
+    found = []
+    for fname, data in jsons.items():
+        fits = []
+        for where, obj in _dicts(data):
+            keys = {str(k).lower(): v for k, v in obj.items()}
+            a, b = keys.get("alpha"), keys.get("beta")
+            if _is_number(a) and _is_number(b):
+                fits.append((where, a, b))
+        bad = [f for f in fits if swapped(f[1], f[2])]
+        if len(bad) >= 2 and len(bad) * 2 > len(fits):
+            where, a, b = bad[0]
+            found.append(AB_MSG.format(file=fname, where=f"{where}." if where else "", alpha=f"{a:.6g}",
+                                       beta=f"{b:.6g}", ratio=AB_RATIO, bad=len(bad), n=len(fits)))
+    for fname, frame in frames.items():
+        cols = {str(c).lower(): c for c in frame.columns}
+        if "alpha" not in cols or "beta" not in cols:
+            continue
+        a = pd.to_numeric(frame[cols["alpha"]], errors="coerce")
+        b = pd.to_numeric(frame[cols["beta"]], errors="coerce")
+        ok = a.notna() & b.notna()
+        bad = int((a[ok].abs() > AB_RATIO * b[ok].abs()).sum())
+        if bad >= 2 and bad * 2 > int(ok.sum()):
+            found.append(AB_MSG.format(file=fname, where="", alpha=f"{a[ok].median():.6g} (median)",
+                                       beta=f"{b[ok].median():.6g}", ratio=AB_RATIO, bad=bad, n=int(ok.sum())))
+    return found
+
+# 5_12: a volatility saved in percent units (t1-barrier-garch-var, b2r_v5_6_r1: the GARCH fit ran on 100 * returns
+# and garch_vol = 25.6, i.e. 2560%, went into the barrier pricer; price 44 against 13). A JSON leaf or CSV column named
+# as a volatility (vol, volatility, *_vol, vol_*; the parent key for a "value" leaf) above VOL_MAX is flagged; sigma,
+# vol-of-vol, volume, percent and ratio names are left alone.
+VOL_MAX = 2.0
+VOL_NAME = re.compile(r"(?<![a-z])(?:vol|volatility|\w+_vol|vol_\w+|\w+_volatility)(?![a-z])", re.I)
+NOT_VOL_NAME = re.compile(r"vol_of_vol|volume|vov|pct|percent|ratio|bps|_bp\b|vix|count|n_|rank|t_?stat|z_?score|"
+                          r"share|contribution", re.I)
+VOL_MSG = ("{file}: {key} = {value} looks like a volatility in percent units (a fit on 100 * returns?); convert it back "
+           "(sigma / 100, variance / 100^2) before using or saving it")
+
+
+def vol_scale_problems(jsons: dict, frames: dict) -> list[str]:
+    import pandas as pd
+
+    found = []
+    for fname, data in jsons.items():
+        for path, name, value in _leaves(data):
+            key = name if name not in ("value", "estimate") else path.split(".")[-2] if "." in path else name
+            if (_is_number(value) and VOL_NAME.fullmatch(key) and not NOT_VOL_NAME.search(key)
+                    and abs(value) > VOL_MAX):
+                found.append(VOL_MSG.format(file=fname, key=path, value=f"{value:.6g}"))
+                break
+    for fname, frame in frames.items():
+        for col in frame.columns:
+            name = str(col)
+            if not VOL_NAME.fullmatch(name) or NOT_VOL_NAME.search(name):
+                continue
+            values = pd.to_numeric(frame[col], errors="coerce").dropna()
+            if len(values) and values.abs().median() > VOL_MAX:
+                found.append(VOL_MSG.format(file=fname, key=col, value=f"{values.abs().median():.6g} (median)"))
+                break
+    return found
+
+
+# 5_12: a VaR/ES/loss summary value in other units than the same number saved elsewhere (t1-standard-var-methods,
+# learnrl_v5_2_r1: var_range_99 held return fractions 0.021 while var_1day.csv held the dollar VaR 21056.26 on the
+# task's $1,000,000 portfolio). A JSON leaf in (0, 1) named as VaR/ES (_risk_kind) or a loss, whose value times a
+# notional stated in the task equals a number saved in another output, is flagged.
+NOTIONAL = re.compile(r"\$\s?([\d,]{4,}(?:\.\d+)?)|\b(?:notional|portfolio value|position size|capital)\b"
+                      r"[^.\n]{0,40}?([\d,]{4,}(?:\.\d+)?)", re.I)
+LOSS_NAME = re.compile(r"(?<![a-z])loss(?:es)?(?![a-z])", re.I)
+SCALE_MSG = ("{file}: {key} = {value} is {other} / {notional:,.0f} — the task states amounts on a {notional:,.0f} "
+             "position; report it in the same units as {where}")
+
+
+def notional_scale_problems(jsons: dict, frames: dict, instruction: str) -> list[str]:
+    import bisect
+
+    import pandas as pd
+
+    notionals = set()
+    for m in NOTIONAL.finditer(instruction):
+        try:
+            value = float((m.group(1) or m.group(2)).replace(",", ""))
+        except ValueError:
+            continue
+        if value >= 1000:
+            notionals.add(value)
+    if not notionals:
+        return []
+    big: list[tuple[float, str]] = []
+    for fname, data in jsons.items():
+        big += [(abs(float(v)), f"{fname}:{p}") for p, _, v in _leaves(data) if _is_number(v) and abs(v) >= 1]
+    for fname, frame in frames.items():
+        for col in frame.columns:
+            values = pd.to_numeric(frame[col], errors="coerce").dropna().to_numpy()[:5000]
+            big += [(abs(float(v)), f"{fname}:{col}") for v in values if abs(v) >= 1]
+    if not big:
+        return []
+    big.sort()
+    keys = [b[0] for b in big]
+    found = []
+    for fname, data in jsons.items():
+        for path, name, value in _leaves(data):
+            if not _is_number(value) or not 0 < abs(value) < 1:
+                continue
+            if _risk_kind(path) is None and not LOSS_NAME.search(name):
+                continue
+            for notional in sorted(notionals):
+                target = abs(value) * notional
+                i = bisect.bisect_left(keys, target * (1 - 1e-7))
+                if i < len(keys) and abs(keys[i] - target) <= 1e-7 * target + 1e-6 and not big[i][1].startswith(fname):
+                    found.append(SCALE_MSG.format(file=fname, key=path, value=f"{value:.6g}", other=f"{keys[i]:.6g}",
+                                                  notional=notional, where=big[i][1]))
+                    break
+            if found and found[-1].startswith(f"{fname}:"):
+                break
+    return found
+
+
+# 5_12: estimates of one quantity by several methods that disagree (t1-mc-greek-surface-1, b1_v5_4_r1: the
+# likelihood-ratio weights used a fresh Z that did not generate S_T, so LR delta was 0.0001 against fd/pathwise
+# 0.587). Sibling keys named as methods (fd, pathwise, lr, mc, analytic, bs, ...) holding numbers (or {"value": x})
+# for one quantity: a value off the group's median by more than a factor 2, or of the opposite sign, is flagged.
+METHOD_KEYS = {"fd", "finite_difference", "finite_diff", "bump", "pathwise", "pw", "ipa", "lr", "likelihood_ratio",
+               "score", "mc", "monte_carlo", "montecarlo", "analytic", "analytical", "closed_form", "exact", "bs",
+               "black_scholes", "formula", "tree", "binomial", "pde", "fft", "crn"}
+AGREE_MSG = ("{file}: {key} = {value} disagrees with the other methods for the same quantity ({others}) — estimates "
+             "of one quantity agree up to noise; check the estimator that is off (its formula, and that it uses the "
+             "same draws that generated the paths)")
+
+
+def method_agreement_problems(jsons: dict) -> list[str]:
+    import statistics as _st
+
+    def number(v):
+        if isinstance(v, dict):
+            v = v.get("value")
+        return float(v) if _is_number(v) else None
+
+    found = []
+    for fname, data in jsons.items():
+        for where, obj in _dicts(data):
+            group = {k: number(v) for k, v in obj.items() if str(k).lower() in METHOD_KEYS}
+            group = {k: v for k, v in group.items() if v is not None}
+            if len(group) < 2:
+                continue
+            values = list(group.values())
+            top = max(abs(v) for v in values)
+            mid = _st.median(values)
+            if top == 0 or abs(mid) < 1e-3 * top:
+                continue
+            worst = max(group, key=lambda k: abs(math.log(abs(group[k] / mid))) if group[k] * mid > 0 else 1e9)
+            v = group[worst]
+            if v * mid <= 0 or not 0.5 <= v / mid <= 2.0:
+                others = ", ".join(f"{k} {x:.6g}" for k, x in group.items() if k != worst)
+                found.append(AGREE_MSG.format(file=fname, key=f"{where}.{worst}" if where else worst,
+                                              value=f"{v:.6g}", others=others))
+                break
+    return found
+
+
+# 5_12: a count named for prices that holds the number of returns (t1-asian-option-levy-curran, all v5 runs:
+# n_prices = len(log_returns) = 692 against 693 closes). An integer JSON leaf named n_/num_/number_of_ + prices/closes
+# that is one less than the row count of an input table, where no input table has that many rows, is flagged.
+PRICE_COUNT = re.compile(r"^(?:n|num|number_of|count)_?(?:prices|closes|close|price_points)$", re.I)
+COUNT_MSG = ("{file}: {key} = {value} is one less than the {rows} rows of {input} — the name counts prices "
+             "(rows), not returns")
+
+
+def count_name_problems(jsons: dict, task_dir) -> list[str]:
+    import pandas as pd
+
+    if task_dir is None:
+        return []
+    rows = {}
+    for path in input_files(task_dir, record=False):
+        if path.suffix.lower() == ".csv":
+            try:
+                rows[path.name] = len(pd.read_csv(path))
+            except Exception:
+                continue
+    if not rows:
+        return []
+    found = []
+    for fname, data in jsons.items():
+        for path, name, value in _leaves(data):
+            if not (isinstance(value, int) and not isinstance(value, bool) and PRICE_COUNT.match(name)):
+                continue
+            if value in rows.values():
+                continue
+            match = [k for k, n in rows.items() if n == value + 1]
+            if match:
+                found.append(COUNT_MSG.format(file=fname, key=path, value=value, rows=value + 1, input=match[0]))
+    return found
+
+# 5_12: a trade ledger with a BUY and a SELL of one instrument on one date (t1-bollinger-backtest-aapl, b2r_v5_6_r1:
+# the exit set in_position = False and the entry test ran on the same bar, re-entering on the exit day).
+SIDE_COLUMN = re.compile(r"type|side|action|direction|trade_type|signal", re.I)
+LEDGER_DATE = re.compile(r"exec(?:ution)?_date|fill_date|trade_date", re.I)
+LEDGER_MSG = ("{file}: a BUY and a SELL of {what} on the same {col} {when} — one position at a time: an exit that "
+              "fills on a day blocks a new entry that day; skip the entry check after an exit")
+
+
+def ledger_problems(frames: dict) -> list[str]:
+    found = []
+    for fname, frame in frames.items():
+        side = next((c for c in frame.columns if SIDE_COLUMN.fullmatch(str(c))), None)
+        if side is None:
+            continue
+        sides = frame[side].astype(str).str.strip().str.upper()
+        if not (sides.eq("BUY").any() and sides.eq("SELL").any()):
+            continue
+        dcol = (next((c for c in frame.columns if LEDGER_DATE.fullmatch(str(c))), None)
+                or next((c for c in frame.columns if str(c).lower() == "date"), None))
+        if dcol is None:
+            continue
+        tcol = next((c for c in frame.columns if re.fullmatch(r"ticker|symbol|asset|instrument", str(c), re.I)), None)
+        keys = [tcol, dcol] if tcol is not None else [dcol]
+        both = frame.assign(_side=sides).groupby(keys)["_side"].agg(lambda s: {"BUY", "SELL"} <= set(s))
+        if both.any():
+            first = both[both].index[0]
+            what = f"{first[0]}" if tcol is not None else "the asset"
+            when = first[1] if tcol is not None else first
+            found.append(LEDGER_MSG.format(file=fname, what=what, col=dcol, when=when))
+    return found
+
+
+# 5_12: a backtest whose hit rate is near 0 (t1-alpha-hedge-strategy, b1_v5_4_r1 and two eval runs: weights set on
+# rebalance days only and ffill over 0.0 did nothing, so the book was flat on most days; hit_rate 0.026).
+HIT_RATE = re.compile(r"(?:daily_)?hit_rate|win_rate|pct_positive_days", re.I)
+HIT_MSG = ("{file}: {key} = {value} — almost no day has a positive return; are positions held between rebalance "
+           "dates (weights carried forward, not zero on non-rebalance days)?")
+
+
+def hit_rate_problems(jsons: dict) -> list[str]:
+    found = []
+    for fname, data in jsons.items():
+        for path, name, value in _leaves(data):
+            if HIT_RATE.fullmatch(name) and _is_number(value) and 0 <= value < 0.1:
+                found.append(HIT_MSG.format(file=fname, key=path, value=f"{value:.6g}"))
+                break
+    return found
+
+
+# 5_12: a date saved as "January 31, 2025" where the task shows no such form (t1-sec-10k-report-long,
+# learn_v5_2_r1: the iXBRL display text was saved; its value is 2025-01-31).
+MONTH_DATE = re.compile(r"^(?:January|February|March|April|May|June|July|August|September|October|November|"
+                        r"December)\s+\d{1,2},\s+\d{4}$")
+MONTH_IN_TEXT = re.compile(r"\b(?:January|February|March|April|May|June|July|August|September|October|November|"
+                           r"December)\s+\d{1,2},\s+\d{4}\b")
+MONTH_MSG = ("{file}: {key} = {value!r} — a date written out in words; save it as YYYY-MM-DD (an iXBRL date fact's "
+             "value is ISO, its displayed text is not)")
+
+
+def month_date_problems(jsons: dict, instruction: str) -> list[str]:
+    if MONTH_IN_TEXT.search(instruction):
+        return []
+    found = []
+    for fname, data in jsons.items():
+        for path, name, value in _leaves(data):
+            if "date" in name.lower() and isinstance(value, str) and MONTH_DATE.match(value.strip()):
+                found.append(MONTH_MSG.format(file=fname, key=path, value=value))
+                break
+    return found
+
+
+# 5_12: keys the task lists as `name_{a,b,c}` (t1-residual-momentum, v4_12_train_r2: saved n_oos_months_a for
+# n_oos_months_model_a). Only in the part of the task after its first Output heading, and only a prefix of 3 or
+# more characters (math such as `r_{i,t}` is not a key list). A listed key missing from every saved JSON is flagged.
+OUTPUT_SECTION = re.compile(r"(?im)^#{1,4}\s*(?:\d+[.)]?\s*)?(?:outputs?|deliverables?|output files?)\b")
+BRACE_KEYS = re.compile(r"`([A-Za-z][\w]{2,})\{([A-Za-z0-9]+(?:,\s?[A-Za-z0-9]+)+)\}(\w*)`")
+BRACE_MSG = "{file}: key(s) the task lists missing: {keys}; save every key the task lists"
+
+
+def brace_key_problems(jsons: dict, instruction: str) -> list[str]:
+    m = OUTPUT_SECTION.search(instruction)
+    if m is None or not jsons:
+        return []
+    wanted = []
+    for b in BRACE_KEYS.finditer(instruction[m.start():]):
+        wanted += [b.group(1) + v.strip() + b.group(3) for v in b.group(2).split(",")]
+    if not wanted:
+        return []
+    saved = {name for data in jsons.values() for _, name, _ in _leaves(data)}
+    saved |= {str(k) for data in jsons.values() for _, obj in _dicts(data) for k in obj}
+    missing = [k for k in dict.fromkeys(wanted) if k not in saved]
+    if not missing:
+        return []
+    target = max(jsons, key=lambda f: len(str(jsons[f])))
+    return [BRACE_MSG.format(file=target, keys=_keys(missing))]
+
+
+# 5_12: one record of a list of like records with several numbers exactly 0 that every sibling has non-zero
+# (t1-yield-curve-bond-immunization, v4_12_train_r2: the FRN record saved accrued, coupon and yield as 0, a default
+# left in place). Counts, flags, indices and similar names are left alone.
+ZERO_SKIP = re.compile(r"count|^n_|_n$|num|flag|index|idx|lag|seed|rank|missing|nan|drop|violation|error|breach|fail|"
+                       r"exceed|outlier|dup|zero|min|lower|start|offset|day|bin|rf", re.I)
+ZERO_MSG = ("{file}: {where} has {keys} exactly 0 while every other record has a value — a default left in place? "
+            "compute them for this record too")
+
+
+def _record_groups(value, where=""):
+    if isinstance(value, list):
+        if len(value) >= 3 and all(isinstance(x, dict) for x in value):
+            yield where, list(enumerate(value))
+        for i, x in enumerate(value[:200]):
+            yield from _record_groups(x, f"{where}[{i}]")
+    elif isinstance(value, dict):
+        vals = list(value.values())
+        if len(vals) >= 3 and all(isinstance(x, dict) for x in vals) and len({frozenset(x) for x in vals}) == 1:
+            yield where, list(value.items())
+        for k, x in value.items():
+            yield from _record_groups(x, f"{where}.{k}" if where else str(k))
+
+
+def zero_record_problems(jsons: dict) -> list[str]:
+    found = []
+    for fname, data in jsons.items():
+        for where, records in _record_groups(data):
+            for label, rec in records:
+                zeros = [k for k, v in rec.items() if _is_number(v) and v == 0 and not ZERO_SKIP.search(str(k))
+                         and all(_is_number(o.get(k)) and o.get(k) != 0 for lab, o in records if lab != label)]
+                if len(zeros) >= 2:
+                    found.append(ZERO_MSG.format(file=fname, where=f"{where}[{label}]" if where else str(label),
+                                                 keys=_keys(zeros)))
+                    break
+            if found and found[-1].startswith(f"{fname}:"):
+                break
+    return found
+
+
+# 5_12: lints of the agent's own scripts, held once at final_answer (solve.py). (a) the convexity term taken twice
+# (t1-first-passage-time, b1_v5_4_r1: mu_rn = r - D - 0.5 sigma^2, drift = mu_rn, then (drift - 0.5 sigma^2) dt);
+# (b) bumped revaluations that draw new random numbers from one shared generator (t1-cme-hdd-option-pricing,
+# b1_v5_4_r1: compute_mc_price(..., rng_base) called for each bump, each call drawing afresh; kappa_sens -5.8 vs -8.1).
+HALF_VAR = (r"(?:0\.5\s*\*\s*\(?\s*\w*sig\w*\s*\*\*\s*2|\(?\s*\w*sig\w*\s*\*\*\s*2\s*\)?\s*/\s*2(?:\.0)?|"
+            r"0\.5\s*\*\s*\w*(?:var|sig2|sigma2)\b)")
+ASSIGN = re.compile(r"^\s*(\w+)\s*=\s*([^\n#]*)", re.M)
+CONVEXITY_MSG = ("{script}: `{line}` subtracts 0.5 sigma^2 from {name}, which already includes -0.5 sigma^2 "
+                 "({origin}); the log drift takes the convexity term once")
+DRAW_METHODS = {"standard_normal", "normal", "random", "uniform", "multivariate_normal", "integers", "choice",
+                "poisson", "exponential", "standard_t", "gamma", "lognormal"}
+BUMP_WORD = re.compile(r"up|down|plus|minus|bump|shock|dn\b", re.I)
+CRN_MSG = ("{script}: {func}(...) is called {k} times for bumped inputs with the same generator {rng}, so each "
+           "revaluation draws new random numbers; bumped Greeks must reuse the same draws (create "
+           "np.random.default_rng(seed) inside the pricer, or pass one pre-drawn array)")
+
+
+def _convexity_twice(name: str, src: str) -> list[str]:
+    last: dict[str, tuple[str, int]] = {}
+    for m in ASSIGN.finditer(src):
+        last[m.group(1)] = (m.group(2), src.count("\n", 0, m.start()) + 1)
+    with_half = {}
+    for var, (expr, line) in last.items():
+        if (re.search(r"-\s*" + HALF_VAR, expr, re.I) and not re.search(r"\b(?:d1|d2|price|call|put)\b", var)
+                and not re.search(r"\bexp\s*\(", expr)):  # a price built with exp(...) is not a drift
+            with_half[var] = f"{var} line {line}"
+    for var, (expr, line) in last.items():  # an alias: drift = mu_rn
+        alias = expr.strip()
+        if var not in with_half and alias in with_half:
+            with_half[var] = with_half[alias]
+    found = []
+    for var, origin in with_half.items():
+        pattern = re.compile(r"\b" + re.escape(var) + r"\b\s*-\s*" + HALF_VAR, re.I)
+        for number, raw in enumerate(src.splitlines(), 1):
+            code = raw.split("#")[0]
+            target = re.match(r"\s*(\w+)\s*=[^=]", code)
+            if target and last.get(target.group(1), ("", number))[1] != number:
+                continue  # overwritten later: this line has no effect
+            if pattern.search(code):
+                found.append(CONVEXITY_MSG.format(script=name, line=code.strip()[:90], name=var, origin=origin))
+                return found
+    return found
+
+
+def _shared_draws(name: str, src: str) -> list[str]:
+    import ast
+    import collections
+
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return []
+    drawing = {}
+    for f in ast.walk(tree):
+        if isinstance(f, ast.FunctionDef):
+            params = [a.arg for a in f.args.args]
+            used = {params.index(c.func.value.id) for c in ast.walk(f)
+                    if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+                    and isinstance(c.func.value, ast.Name) and c.func.value.id in params
+                    and c.func.attr in DRAW_METHODS}
+            if used:
+                drawing[f.name] = (used, params)
+    calls = collections.Counter()
+    for c in ast.walk(tree):
+        if not (isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id in drawing):
+            continue
+        used, params = drawing[c.func.id]
+        bumped = any(isinstance(a, ast.BinOp) or (isinstance(a, ast.Name) and BUMP_WORD.search(a.id))
+                     for a in list(c.args) + [k.value for k in c.keywords])
+        if not bumped:
+            continue
+        for i in used:
+            rng = None
+            if i < len(c.args) and isinstance(c.args[i], ast.Name):
+                rng = c.args[i].id
+            for k in c.keywords:
+                if k.arg == params[i] and isinstance(k.value, ast.Name):
+                    rng = k.value.id
+            if rng:
+                calls[(c.func.id, rng)] += 1
+    return [CRN_MSG.format(script=name, func=f, k=k, rng=rng) for (f, rng), k in calls.items() if k >= 2][:1]
+
+
+def script_problems(scripts) -> list[str]:
+    """Lint findings for the agent's saved scripts (paths); each holds final_answer once (solve.py)."""
+    found = []
+    for path in scripts:
+        try:
+            src = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        name = pathlib.Path(path).name
+        for lint in (_convexity_twice, _shared_draws):
+            try:
+                found += lint(name, src)
+            except Exception as exc:
+                log(f"script lint failed: {type(exc).__name__}: {exc}")
+    return found[:2]
+
+def spec_problems(out: pathlib.Path, instruction: str, inputs: frozenset[str] = frozenset(),
+                  task_dir: pathlib.Path | None = None) -> list[str]:
+    """The spec audit of the saved files (see the comment above); at most SPEC_PER_FILE findings per file."""
+    import json
+
+    import pandas as pd
+
+    jsons, frames = {}, {}
+    for path in sorted(out.rglob("*")):
+        if not path.is_file() or path.is_symlink() or path.name in SCORER_FILES:
+            continue
+        try:
+            if path.suffix == ".json":
+                jsons[path.name] = json.loads(path.read_text(encoding="utf-8"))
+            elif path.suffix == ".csv" and path.stat().st_size < 20_000_000:
+                frames[path.name] = pd.read_csv(path)
+        except Exception:
+            continue  # output_problems reports files that do not open
+    found = header_problems(out, instruction, inputs)
+    templates = key_templates(instruction)
+    for fname, data in jsons.items():
+        found += template_problems(fname, data, instruction, templates)
+    found += clamp_problems(jsons, frames, instruction)
+    found += placeholder_problems(jsons, frames)
+    task_dir = task_dir if task_dir is not None else _TASK_DIR
+    for check in (lambda: date_bound_problems(frames, instruction, task_dir),  # 5_2
+                  lambda: p_value_problems(jsons, frames, instruction),
+                  lambda: sum_problems(jsons, frames, instruction),
+                  lambda: total_problems(jsons, frames),
+                  lambda: bool_text_problems(out, frames, instruction),  # 5_6
+                  lambda: var_es_problems(jsons, frames, instruction),  # 5_9
+                  lambda: hedge_pnl_problems(jsons, instruction),  # 5_10
+                  lambda: alpha_beta_problems(jsons, frames),  # 5_10
+                  lambda: vol_scale_problems(jsons, frames),  # 5_12
+                  lambda: notional_scale_problems(jsons, frames, instruction),
+                  lambda: method_agreement_problems(jsons),
+                  lambda: count_name_problems(jsons, task_dir),
+                  lambda: ledger_problems(frames),
+                  lambda: hit_rate_problems(jsons),
+                  lambda: month_date_problems(jsons, instruction),
+                  lambda: brace_key_problems(jsons, instruction),
+                  lambda: zero_record_problems(jsons)):
+        try:  # one check failing never hides the others
+            found += check()
+        except Exception as exc:
+            log(f"spec audit check failed: {type(exc).__name__}: {exc}")
+    per_file: dict[str, int] = {}
+    kept = []
+    for problem in found:
+        fname = problem.split(":", 1)[0].split(".", 1)[0]
+        per_file[fname] = per_file.get(fname, 0) + 1
+        if per_file[fname] <= SPEC_PER_FILE:
+            kept.append(problem)
+    return kept
+
+
+HOLD_MARKS = ("are not saved yet", "does not open", "the task drops the '0.'", "the task asks for an integer percent",
+              "header differs from the task's", "header lacks the task's", "keys of the form",
+              "where the task's example has a number",
+              "check: summary value differs from", "but the task clamps",
+              "a date-only end bound includes the whole day", "a p-value outside [0, 1]", "but it holds p-values",
+              "a test that ran gives a number in [0, 1]", "a p-value its siblings have",
+              "but the task states they sum to 1", "the fit did not converge",
+              "booleans are written True/False; the task shows true/false", "VaR is a loss quantile", "ES (the mean loss beyond VaR) is above VaR", "check the coefficient order",
+              "a delta hedge offsets most of the option's move", "save every key the example shows",
+              "looks like a volatility in percent units", "report it in the same units as",
+              "disagrees with the other methods for the same quantity", "the name counts prices",
+              "one position at a time", "almost no day has a positive return", "a date written out in words",
+              "save every key the task lists", "a default left in place")
+
+
+# 5_9: findings about the files themselves, their headers and keys; every other finding is about values, and while
+# named files are missing it carries AFTER_MISSING
+AFTER_MISSING = " (fix after the missing files are saved)"
+NOT_VALUE_MARKS = ("are not saved yet", "does not open", "is a symbolic link", "files saved; the limit",
+                   "header differs from the task's", "header lacks the task's", "keys of the form",
+                   "key(s) of the task's example missing", "(as in the task's example), not",
+                   "the task drops the '0.'", "the task asks for an integer percent",
+                   "booleans are written True/False")
+
+
+def value_level(problem: str) -> bool:
+    if problem.endswith(("is empty", "has a header but no rows")):
+        return False
+    return not any(m in problem for m in NOT_VALUE_MARKS)
+
+
+def holds_finish(problem: str) -> bool:
+    """Whether an output problem holds the first final_answer (once): a run that ends with it fails. Keys missing
+    against the task's JSON example (4_1) stay a note only, as before: examples often show a subset of the keys."""
+    return problem.endswith(("is empty", "has a header but no rows")) or any(m in problem for m in HOLD_MARKS)
+
+
+# 5_4: a fit that stopped without converging (t1-ipca-latent-factors, v5_3 r1 and r2: both saved als_converged=false
+# after 200 = max_iter iterations, testing the change in the parameters, which drift under the factor rotation, and
+# finished with budget left). Only a saved key named *converged* that is false, or a key named like iterations/n_iter
+# whose value equals a max-iterations parameter of the task's params JSON. Holds final_answer once.
+CONVERGED_KEY = re.compile(r"converged", re.I)
+NOT_CONVERGED_KEY = re.compile(r"not|non|unconverged|fail", re.I)  # "not_converged": false is good news
+ITERATIONS_KEY = re.compile(r"(?:^|_)(?:n_?)?(?:iter|iters|iteration|iterations|its)(?:_used|_run|_taken|_done)?$|"
+                            r"^n_?iter", re.I)
+MAX_ITER_KEY = re.compile(r"max(?:imum)?_?(?:n_?)?(?:iter|iters|iteration|iterations|its)$|maxiter", re.I)
+CONVERGE_MSG = ("{file}: {key} is {value} — the fit did not converge; check the stopping rule (test the change in the "
+                "objective) before finishing")
+
+
+def max_iterations(task_dir: pathlib.Path | None) -> dict[str, int]:
+    """The max-iterations parameters (name -> value) in the task's params JSON, nested objects included."""
+    if task_dir is None:
+        return {}
+    try:
+        params = params_json(task_dir)
+    except Exception:
+        return {}
+    found: dict[str, int] = {}
+
+    def walk(value) -> None:
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                if isinstance(inner, (dict, list)):
+                    walk(inner)
+                elif (MAX_ITER_KEY.search(str(key)) and isinstance(inner, int) and not isinstance(inner, bool)
+                      and inner > 1):
+                    found[str(key)] = inner
+        elif isinstance(value, list):
+            for inner in value[:50]:
+                walk(inner)
+
+    walk(params)
+    return found
+
+
+def convergence_problems(fname: str, data, limits: dict[str, int]) -> list[str]:
+    """A saved key named *converged* equal to false, or an iterations count equal to a max-iterations parameter."""
+    found = []
+    for path, name, value in _leaves(data):
+        path = path[:-len(".value")] if path.endswith(".value") else path
+        if CONVERGED_KEY.search(name) and not NOT_CONVERGED_KEY.search(name):
+            if value is False or (isinstance(value, str) and value.strip().lower() == "false"):
+                found.append(CONVERGE_MSG.format(file=fname, key=path, value="False"))
+        elif (limits and ITERATIONS_KEY.search(name) and not MAX_ITER_KEY.search(name) and "max" not in name.lower()
+              and isinstance(value, int) and not isinstance(value, bool) and value in limits.values()):
+            limit = next(k for k, v in limits.items() if v == value)
+            found.append(CONVERGE_MSG.format(file=fname, key=path, value=f"{value}, the {limit} limit"))
+        if len(found) >= 2:
+            break
+    return found
+
+
+def output_problems(out: pathlib.Path, instruction: str, inputs: frozenset[str] = frozenset(),
+                    task_dir: pathlib.Path | None = None) -> list[str]:
+    """Plain facts that would fail the outputs before any number is judged: a file the task names under /app/output
+    or /output that is missing, a JSON/CSV/Parquet file that does not open or is empty, NaN or infinite values, empty
+    objects, nulls or empty strings, a JSON file whose key names or types differ from the task's example (4_1), and
+    the platform's limits (256 files, 64 MiB, no symbolic links). An empty list is not reported: it can be a correct
+    result."""
+    import json
+
+    problems: list[str] = []
+    files = [p for p in out.rglob("*") if (p.is_file() or p.is_symlink()) and p.name not in SCORER_FILES]
+    named = named_outputs(instruction, inputs)
+    templates = json_templates(instruction, inputs)
+    may_be_empty = empty_allowed(instruction, named)
+    missing = [name for name in named if not (out / name).exists()]
+    if missing:  # one line, so a task with many files shows all of them
+        problems.append(f"{len(missing)} of {len(named)} files named in the task are not saved yet: "
+                        f"{', '.join(missing)}")
+    if len(files) > 256:
+        problems.append(f"{len(files)} files saved; the limit is 256")
+    iteration_limits = max_iterations(task_dir if task_dir is not None else _TASK_DIR)
+    for path in files:
+        if path.is_symlink():
+            problems.append(f"{path.name} is a symbolic link (refused by the platform)")
+            continue
+        try:
+            if path.stat().st_size == 0:
+                problems.append(f"{path.name} is empty")
+            elif path.suffix == ".json":
+                found: list[str] = []
+                data = json.loads(path.read_text(encoding="utf-8"))
+                _bad_numbers(data, "", found)
+                problems += [f"{path.name}: {f} (fine only where the task asks for it)" for f in found[:3]]
+                only = [n for n in named if n.lower().endswith(".json")] == [path.name]  # 5_11
+                problems += json_structure(path.name, data, templates, only_json=only) if templates else []
+                try:  # 5_4: a solver flag that says the fit stopped without converging
+                    problems += convergence_problems(path.name, data, iteration_limits)
+                except Exception as exc:
+                    log(f"convergence check failed: {type(exc).__name__}: {exc}")
+            elif path.suffix == ".csv":
+                import pandas as pd
+
+                frame = pd.read_csv(path)
+                if frame.empty and path.name not in may_be_empty:  # 5_1: unless the task allows a header only
+                    problems.append(f"{path.name} has a header but no rows")
+                # 4_3: only a column with no usable value in any row. Tasks often require NaN or empty cells in
+                # some rows (CIR: market_yield NaN where no market yield; SMA: pnl empty on BUY rows), and the old
+                # any-NaN note sent 04 after them for about 20 requests on three units that already passed.
+                usable = frame.apply(lambda c: c.map(lambda v: isinstance(v, str) and v.strip() != ""
+                                                     or (isinstance(v, (int, float)) and v == v
+                                                         and abs(v) != float("inf"))))
+                bad = frame.columns[~usable.any()].tolist() if not frame.empty else []
+                if bad:
+                    problems.append(f"{path.name}: column(s) {', '.join(map(str, bad[:5]))} have no value in any "
+                                    "row (all NaN, infinite or empty)")
+            elif path.suffix == ".parquet":
+                import pyarrow.parquet as pq
+
+                pq.read_metadata(path)
+        except Exception as exc:
+            problems.append(f"{path.name} does not open: {type(exc).__name__}: {str(exc)[:120]}")
+    try:  # 5_1: the spec audit (headers, key templates, clamps, placeholders); a failure here never hides the rest
+        problems += spec_problems(out, instruction, inputs, task_dir)
+    except Exception as exc:
+        log(f"spec audit failed: {type(exc).__name__}: {exc}")
+    if missing:  # 5_9: the missing files first (credit migration 5_8 chased a NaN p-value with 5 files unsaved)
+        problems = [p + AFTER_MISSING if value_level(p) else p for p in problems]
+    problems.sort(key=lambda p: not holds_finish(p))  # the findings that hold final_answer first (stable)
+    return problems[:8]
+
+
+# 5_3: a parameter the task names but the final script never uses (learn_v5_2_r1, t1-barrier-garch-var: n_contracts
+# was read into a variable that fed nothing saved). Report only: it never holds final_answer (no HOLD_MARKS phrase).
+PARAMS_FILE = re.compile(r"param|config", re.I)
+PARAMS_SKIP = {"description", "notes", "note", "seed", "random_seed", "version", "comment", "comments", "name", "id"}
+
+
+def params_json(task_dir: pathlib.Path) -> dict:
+    """The top-level keys of the task's parameter files (input JSON objects named *param* or *config*), merged."""
+    import json
+
+    merged: dict = {}
+    for path in input_files(pathlib.Path(task_dir), record=False):
+        if path.suffix.lower() != ".json" or not PARAMS_FILE.search(path.stem):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            merged.update(data)
+    return merged
+
+
+def _named_in(instruction: str, key: str) -> bool:
+    """Whether the task names the key as a parameter: in backticks or quotes always; as a bare word only when the key
+    is long enough not to be an ordinary word or symbol (K, r, T) and is not on the skip list."""
+    quoted = re.search(r"[`'\"]" + re.escape(key) + r"[`'\"]", instruction)
+    if quoted:
+        return True
+    if key.lower() in PARAMS_SKIP or len(key) <= 3 or "_" not in key:
+        return False
+    return re.search(r"(?<![\w.])" + re.escape(key) + r"(?![\w])", instruction) is not None
+
+
+def _target_names(target) -> list[str] | None:
+    """Names bound by a plain assignment target (a name or a tuple of names), else None."""
+    import ast
+
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, ast.Starred):
+        return _target_names(target.value)
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names = []
+        for elt in target.elts:
+            sub = _target_names(elt)
+            if sub is None:
+                return None
+            names += sub
+        return names
+    return None
+
+
+def _live_keys(script_text: str, keys: list[str]) -> set[str] | None:
+    """Keys whose value reaches something the script does (a call, a saved dict, a return, a condition): a key read
+    into variables that feed only other unused variables is not live. None when the script does not parse."""
+    import ast
+
+    import warnings
+
+    try:
+        with warnings.catch_warnings():  # invalid escapes in the model's strings warn at parse time
+            warnings.simplefilter("ignore")
+            tree = ast.parse(script_text)
+    except (SyntaxError, ValueError):
+        return None
+    wanted = set(keys)
+    deps: dict[str, set[str]] = {}
+    live: set[str] = set()
+
+    def loads(node) -> set[str]:
+        found, stack = set(), [node]
+        while stack:
+            n = stack.pop()
+            if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Store):
+                found.add(n.id)
+            elif isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value in wanted:
+                found.add("\0" + n.value)
+            elif isinstance(n, ast.Attribute) and n.attr in wanted:
+                found.add("\0" + n.attr)
+            elif isinstance(n, ast.keyword) and n.arg in wanted:
+                found.add("\0" + n.arg)
+            stack += [c for c in ast.iter_child_nodes(n) if not isinstance(c, ast.stmt)]
+        return found
+
+    for stmt in ast.walk(tree):
+        if not isinstance(stmt, ast.stmt):
+            continue
+        if isinstance(stmt, ast.Assign):
+            targets = [_target_names(t) for t in stmt.targets]
+            names = None if any(t is None for t in targets) else [n for t in targets for n in t]
+        elif isinstance(stmt, (ast.AugAssign, ast.AnnAssign)) and getattr(stmt, "value", None) is not None:
+            names = _target_names(stmt.target)
+        else:
+            names = None
+        if names is not None:
+            used = loads(stmt.value)
+            for name in names:
+                deps.setdefault(name, set()).update(used)
+        else:
+            live |= loads(stmt)
+    todo = list(live)
+    while todo:
+        for dep in deps.get(todo.pop(), ()):
+            if dep not in live:
+                live.add(dep)
+                todo.append(dep)
+    return {k for k in keys if "\0" + k in live or k in live}
+
+
+def unused_params(script_text: str, params: dict, instruction: str) -> list[str]:
+    """Report-only check (never holds final_answer): numeric top-level keys of the task's params JSON that the
+    instruction names but the final script never uses, either absent from its text or only read into variables that
+    feed nothing (a value never reaching a call, a saved result or a condition). Values 0 and 1 are skipped: a
+    horizon of 1 year or a zero cost is often correctly left out (three passing credit-VaR runs ignored
+    horizon_years = 1)."""
+    keys = [k for k, v in params.items() if isinstance(k, str) and isinstance(v, (int, float))
+            and not isinstance(v, bool) and v not in (0, 1) and _named_in(instruction, k)]
+    if not keys or not script_text.strip():
+        return []
+    live = _live_keys(script_text, keys)
+    found = []
+    for key in keys:
+        in_text = re.search(r"(?<![\w])" + re.escape(key) + r"(?![\w])", script_text) is not None
+        if not in_text or (live is not None and key not in live):
+            found.append(f"check: params key '{key}' (named in the task) is never used in your script")
+    return found
+
+
+def output_state(out: pathlib.Path) -> tuple:
+    """A cheap fingerprint of the output folder (names, sizes, modification times)."""
+    try:
+        return tuple(sorted((str(p.relative_to(out)), p.stat().st_size, p.stat().st_mtime_ns)
+                            for p in out.rglob("*") if p.is_file() and p.name not in SCORER_FILES))
+    except OSError:
+        return ()

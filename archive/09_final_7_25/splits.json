@@ -1,0 +1,43 @@
+{
+  "protocol": {
+    "train": "Inspect failures in detail and write general notes from them.",
+    "valid": "Run every round to compare versions. Look only at pass/fail and the failing check name; keep a change only if it is also justified by train failures.",
+    "test": "Do not run or open until a version is ready to submit. Run once per candidate version. Never use it to decide what to change.",
+    "rule": "Notes must stay general (rule 8): no unit-specific formulas, constants or reference values.",
+    "note": "All sets are public practice units, so even test is not unseen by the world, only by this tuning process."
+  },
+  "train": [
+    "t1-EXAMPLE-bs-greeks-pde",
+    "t1-cir-bond-pricing",
+    "t1-zero-coupon-bootstrapping",
+    "t1-implied-vol-approximations",
+    "t1-var-es-estimation",
+    "t1-american-option-fd-new",
+    "t1-sma-crossover-spy",
+    "t1-fx-forward-cross-rate",
+    "t1-credit-migration-matrix",
+    "t1-residual-momentum",
+    "t1-yield-curve-bond-immunization",
+    "t1-smith-tail-index"
+  ],
+  "valid": [
+    "t1-digital-barrier-options",
+    "t1-interest-rate-cap-floor",
+    "t1-cross-sectional-momentum",
+    "t1-standard-var-methods",
+    "t1-fama-french-factor-model-new",
+    "t1-copula-equity-fitting",
+    "t1-variance-swap-replication",
+    "t1-fx-carry-forward-hedge"
+  ],
+  "test": [
+    "t1-asian-option-levy-curran",
+    "t1-merton-jump-diffusion",
+    "t1-hull-white-swaption",
+    "t1-swap-curve-bootstrap-ois",
+    "t1-ewma-portfolio-risk-decomposition",
+    "t1-bollinger-backtest-aapl",
+    "t1-double-sort",
+    "t1-brinson-sector-attribution"
+  ]
+}
