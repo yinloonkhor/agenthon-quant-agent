@@ -1,6 +1,6 @@
 # Archive
 
-Every version of the agent I built for Agenthon 2026 Track 1, from the first hand-written loop to the Final
+Every version of the agent I built for Agenthon 2026 Track 1 (a NeurIPS 2026 competition), from the first hand-written loop to the Final
 submission. Each folder is a snapshot of the code as it was built into that version's image, left as it ran.
 The notes on each version (design, test runs, what I learned) are in [`notes/`](notes/).
 
