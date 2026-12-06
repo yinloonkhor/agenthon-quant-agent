@@ -2,7 +2,8 @@
 
 An LLM agent that solves quantitative-finance coding tasks, such as option pricing, VaR and expected shortfall,
 backtests and yield curves, by writing and running Python in a sandbox. I built it solo (as team RizYL) for
-**Agenthon 2026, Track 1 (Coding)** and **ranked 7th of 61** on the hidden Final set.
+**Agenthon 2026, Track 1 (Coding)**, where it reached the **second-highest score** on the hidden Final set: 0.1429,
+ranked 7th of 61 because teams on equal scores were ordered by upload time.
 
 Every team had to use the same model (`nvidia/nemotron-3-super-120b-a12b`) with at most 25 requests per task.
 Hidden tests check every number the agent saves, so the work was all in the harness around the model.
@@ -139,9 +140,9 @@ MSYS_NO_PATHCONV=1 docker run --rm --env-file .env --read-only --tmpfs /tmp:rw,s
 | 06 | 0.3721 | |
 | 07 | not recorded | |
 | 08 | not recorded | |
-| 09 (Final) | | **0.1429**, rank 7 of 61 |
+| 09 (Final) | | **0.1429** (second-highest score), rank 7 of 61 |
 
-Final scores are pass@1 on the hidden Final set; the top score was 0.1786 (five teams tied, ranked by upload time).
+Final scores are pass@1 on the hidden Final set; the top score was 0.1786 (five teams tied on it), and teams on equal scores were ranked by upload time.
 
 On the 86 public practice units, version 09 passes 60 by each unit's best recent run (a single run lands lower,
 roughly 45-50 at normal model speed).
